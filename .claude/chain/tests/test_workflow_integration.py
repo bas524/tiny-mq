@@ -12,6 +12,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_workflow_contract import WorkflowFixture
 CHAIN = Path(__file__).resolve().parents[1]
@@ -71,6 +72,67 @@ class DecisionSourceIntegrationTest(unittest.TestCase):
             with self.subTest(key=key):
                 with self.assertRaises(ValueError): self.read()
             self.ref[key] = old
+
+
+class MaintenanceTargetFilesTest(unittest.TestCase):
+    def setUp(self):
+        self.f = WorkflowFixture()
+        self.addCleanup(self.f.close)
+        self.openspec = importlib.import_module('openspec')
+        self.route = importlib.import_module('route')
+        self.change = 'M-99-example'
+        changes = self.f.root / 'openspec/changes'
+        directory = changes / self.change
+        directory.mkdir()
+        self.task = self.f.root / 'tasks' / (self.change + '.md')
+        self.task.parent.mkdir()
+        (directory / '.openspec.yaml').write_text(
+            f'task_ref: {self.task.relative_to(self.f.root)}\n', encoding='utf-8')
+        for name, value in (('ROOT', self.f.root), ('CHANGES', changes)):
+            setting = patch.object(self.openspec, name, value)
+            setting.start()
+            self.addCleanup(setting.stop)
+
+    def write_task(self, *headings):
+        body = '# Maintenance example\n\n## Spec ref\nREQ-79-1\n\n'
+        body += '## Done criteria\n`DemoTest.Example` passes.\n\n'
+        body += ''.join(f'## {heading}\n\n- `code.py`\n\n' for heading in headings)
+        self.task.write_text(body, encoding='utf-8')
+
+    def test_both_headings_keep_the_same_write_boundary(self):
+        for heading in ('Target files', 'Scope-lock'):
+            with self.subTest(heading=heading):
+                self.write_task(heading)
+                self.openspec.check_archive_admission(self.change)
+                self.f.git('add', 'tasks', 'openspec/changes/' + self.change)
+                self.f.git('commit', '-qm', 'pin maintenance input')
+
+                ctx = self.route.Context(str(self.f.root), {}, dict(os.environ))
+                ctx.stage = 'producer'
+                ctx.data = {'target_files': ['code.py']}
+                ctx.outdir = str(self.f.root / 'handoffs/current' / self.change)
+                ctx.pkg = str(Path(ctx.outdir) / 'producer.json')
+                allowed = self.f.root / 'code.py'
+                original = allowed.read_bytes()
+                allowed.write_text('value = 2\n', encoding='utf-8')
+                self.route.check_scope_lock(ctx)
+
+                denied = self.f.root / 'outside.py'
+                denied.write_text('value = 3\n', encoding='utf-8')
+                with self.assertRaises(self.route.StopChain):
+                    self.route.check_scope_lock(ctx)
+                log = Path(ctx.outdir, 'chain.log').read_text(encoding='utf-8')
+                self.assertIn('SCOPE-VIOLATION', log)
+                self.assertIn('outside.py', log)
+                denied.unlink()
+                allowed.write_bytes(original)
+
+    def test_scope_heading_must_be_present_and_unambiguous(self):
+        for headings in ((), ('Target files', 'Scope-lock')):
+            with self.subTest(headings=headings):
+                self.write_task(*headings)
+                with self.assertRaisesRegex(ValueError, 'один раздел Target files'):
+                    self.openspec.check_archive_admission(self.change)
 
 
 class WorkflowProcessIntegrationTest(unittest.TestCase):

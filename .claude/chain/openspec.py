@@ -286,12 +286,15 @@ def check_archive_admission(change_id):
     if path.stem != change_id:
         raise ValueError("task_ref должен указывать на постановку этого change-id внутри компонента")
     text = path.read_text(encoding="utf-8")
-    headings = {line[3:].strip() for line in text_lines(text) if line.startswith("## ")}
+    headings = [line[3:].strip() for line in text_lines(text) if line.startswith("## ")]
     if re.fullmatch(r"M-[0-9]+-[a-z0-9-]+", path.stem):
-        if not {"Spec ref", "Done criteria"} <= headings:
+        if not {"Spec ref", "Done criteria"}.issubset(headings):
             raise ValueError("задаче сопровождения нужны Spec ref и Done criteria")
+        scope_headings = [title for title in headings if title in ("Target files", "Scope-lock")]
+        if len(scope_headings) != 1:
+            raise ValueError("задаче сопровождения нужен один раздел Target files (или Scope-lock)")
         return
-    if not re.fullmatch(r"[0-9]+-[a-z0-9-]+", path.stem) or not {"Problem", "Acceptance Criteria", "Stop-conditions"} <= headings:
+    if not re.fullmatch(r"[0-9]+-[a-z0-9-]+", path.stem) or not {"Problem", "Acceptance Criteria", "Stop-conditions"}.issubset(headings):
         raise ValueError("task_ref не распознаётся как SDD или задача сопровождения")
     if admission.read_plan(text) is not None:
         raise ValueError("ограниченный допуск не разрешает archive всей SDD")
