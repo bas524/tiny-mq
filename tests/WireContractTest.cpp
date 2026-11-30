@@ -14,6 +14,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <ctime>
+#include <future>
 #include <iostream>
 #include <limits>
 #include <mutex>
@@ -955,6 +956,14 @@ void checkExpiredErrorDrain() {
             ScriptedWriter writer;
             auto dependencies = BrokerServer::productionDependencies();
             dependencies.clock = [&] { return clock.now(); };
+            std::promise<void> accepted;
+            auto protocolReady = accepted.get_future();
+            const auto factory = dependencies.factory;
+            dependencies.factory = [&](const WireLimits& wireLimits, WireTime now) {
+                auto protocol = factory(wireLimits, now);
+                accepted.set_value();
+                return protocol;
+            };
             dependencies.writer = [&](auto& socket, auto data) { return writer.write(socket, data); };
             BrokerServer server(limits, dependencies);
             auto peer = connectPeer(server.startLoopback());
@@ -967,6 +976,8 @@ void checkExpiredErrorDrain() {
             } else {
                 ASSERT_TRUE(writePeer(*peer, "CONNECT\n"));
             }
+            // A clock sample alone can come from the reactor before accept.
+            ASSERT_EQ(protocolReady.wait_for(kWait), std::future_status::ready);
             ASSERT_TRUE(clock.observeClockAtCurrentTime(server));
             clock.advance(heartbeat ? 80ms : limits.handshake, server);
             ASSERT_TRUE(writer.waitBlocked(error));
