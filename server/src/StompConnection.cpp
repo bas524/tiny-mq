@@ -251,10 +251,26 @@ struct StompConnection::Impl {
       closed = true; return immediate();
     } catch (const std::runtime_error& failure) {
       const std::string_view code(failure.what());
-      std::string response = "ERROR\nmessage:";
+      constexpr std::string_view prefix = "ERROR\nmessage:";
+      constexpr std::string_view versionHeader = "version:1.2\n";
+      std::size_t responseBytes = prefix.size();
+      for (const auto size : {code.size(), std::size_t{3},
+                              code == "version" ? versionHeader.size() : std::size_t{0}}) {
+        if (size > std::numeric_limits<std::size_t>::max() - responseBytes) {
+          closed = true; return immediate();
+        }
+        responseBytes += size;
+      }
+      if (responseBytes > budget ||
+          responseBytes > std::numeric_limits<std::size_t>::max() - pending) {
+        closed = true; return immediate();
+      }
+      std::string response;
+      response.reserve(responseBytes);
+      response += prefix;
       response += code;
       response += '\n';
-      if (code == "version") { response += "version:1.2\n"; }
+      if (code == "version") { response += versionHeader; }
       response += '\n'; response += '\0';
       try { append(result, response, budget); }
       catch (const std::length_error&) { closed = true; return immediate(); }
