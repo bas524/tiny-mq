@@ -94,6 +94,7 @@ struct BrokerServer::Impl {
 
   WireLimits limits;
   BrokerDependencies dependencies;
+  std::vector<std::byte> readBuffer;
   std::unique_ptr<Reactor> reactor;
   std::optional<Poco::Net::ServerSocket> listener;
   std::jthread worker;
@@ -201,11 +202,10 @@ struct BrokerServer::Impl {
   void read(std::uint64_t id, bool pollError) {
     auto& peer = *peers.at(id);
     try {
-      std::vector<std::byte> buffer(std::min(limits.frame_bytes, std::size_t{65536}));
-      const int count = peer.socket.receiveBytes(buffer.data(), static_cast<int>(buffer.size()));
+      const int count = peer.socket.receiveBytes(readBuffer.data(), static_cast<int>(readBuffer.size()));
       if (count == 0) { event(id, WireEof{}, true); }
       else if (count > 0) {
-        event(id, WireBytes{std::span<const std::byte>(buffer.data(), static_cast<std::size_t>(count))});
+        event(id, WireBytes{std::span<const std::byte>(readBuffer.data(), static_cast<std::size_t>(count))});
       } else if (pollError || (errno != EAGAIN && errno != EWOULDBLOCK)) {
         event(id, WireFailure{WireFailureKind::read}, true);
       }
@@ -322,6 +322,7 @@ BrokerDependencies BrokerServer::productionDependencies() {
 BrokerServer::~BrokerServer() noexcept { stop(); }
 std::uint16_t BrokerServer::startLoopback() {
   if (impl_->started || impl_->stopping.load()) { throw Poco::IllegalStateException("Loopback can only be started once"); }
+  impl_->readBuffer.resize(std::min(impl_->limits.frame_bytes, std::size_t{65'536}));
   impl_->reactor = std::make_unique<Impl::Reactor>(*impl_);
   impl_->listener.emplace(Poco::Net::SocketAddress("127.0.0.1", 0));
   impl_->listener->setBlocking(false);
