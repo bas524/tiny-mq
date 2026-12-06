@@ -2,6 +2,7 @@
 import copy
 import importlib
 import json
+import os
 import shutil
 import sys
 import subprocess
@@ -422,6 +423,136 @@ class WorkflowRuntimeTest(unittest.TestCase):
             self.assertEqual(policy['provider'], 'deepseek')
             self.assertEqual(policy['base_url'], 'https://api.deepseek.com/')
             self.assertFalse(policy['proxy_enabled']); self.assertFalse(policy['approval_escalation'])
+
+    def test_corporate_provider_is_explicit(self):
+        state = self.runtime._read(self.change)
+        state['models']['critic'] = 'claude-opus-5-5'
+        with patch.object(self.runtime, '_read', return_value=state):
+            policy = self.runtime.policy(self.change, 'critic')
+            self.assertEqual((policy['provider'], policy['profile'], policy['base_url']),
+                             ('vk', 'claude-code', 'https://ai-proxy.vk.team'))
+            self.assertTrue(policy['proxy_enabled'])
+            self.assertFalse(policy['network_enabled'])
+            self.assertFalse(policy['mcp_enabled'])
+            self.assertFalse(policy['approval_escalation'])
+            state['models']['reviewer'] = 'claude-opus-5-5'
+            with self.assertRaisesRegex(ValueError, 'limited to the critic'):
+                self.runtime.policy(self.change, 'reviewer')
+            state['models']['critic'] = 'claude-opus-5-5-unapproved'
+            with self.assertRaisesRegex(ValueError, 'unapproved model provider'):
+                self.runtime.policy(self.change, 'critic')
+            state['models']['critic'] = state['models']['producer']
+            with self.assertRaisesRegex(ValueError, 'producer/critic provider independence'):
+                self.runtime.policy(self.change, 'critic')
+
+    def test_default_critic_is_opus_and_legacy_cannot_dispatch_it(self):
+        from workflow_runtime import Runtime
+
+        chain = Path(__file__).resolve().parents[1]
+        config = self.f.root / '.claude/chain/chain.env'
+        config.write_bytes((chain / 'chain.env').read_bytes())
+        runtime = Runtime(self.f.root)
+        self.assertEqual(runtime.config['MODEL_CRITIC'], 'claude-opus-5-5')
+        self.assertEqual(runtime.config['WRAPPER_CRITIC'], '')
+        with self.assertRaisesRegex(ValueError, 'pinned model policy changed'):
+            runtime.resume(self.change, 'Check previous model binding')
+        self.assertEqual(runtime._read(self.change)['models']['critic'], 'deepseek-v4-pro')
+
+    def test_corporate_provider_frozen_credential_channel(self):
+        from workflow_runtime import _FROZEN_HOST
+
+        state = self.runtime._read(self.change)
+        state['models']['critic'] = 'claude-opus-5-5'
+        observer = Path(state['output']) / 'observer'
+        observer.mkdir(parents=True)
+        token = 'SYNTHETIC_TEST_TOKEN'
+        client = self.f.root / 'fake-claude'
+        client.write_text(
+            '#!' + sys.executable + '\n'
+            'import json,os,pathlib,sys\n'
+            'assert "VK_AI_TOKEN" not in os.environ\n'
+            'assert os.environ["ANTHROPIC_AUTH_TOKEN"] == "".join(("SYNTHETIC_", "TEST_TOKEN"))\n'
+            'assert os.environ["ANTHROPIC_BASE_URL"] == "https://ai-proxy.vk.team"\n'
+            'assert pathlib.Path.cwd() == pathlib.Path(os.environ["CLAUDE_CONFIG_DIR"])\n'
+            'assert os.environ["HOME"] == os.environ["CLAUDE_CONFIG_DIR"]\n'
+            'assert sys.stdin.read() == "synthetic input"\n'
+            'print("PRIVATE_TOOL_FREE_CLIENT_OK")\n')
+        client.chmod(0o700)
+        state['checkpoint'] = {'subject': self.runtime._subject()}
+        self.runtime._save(self.change, state)
+        command = [str(client), *_FROZEN_HOST['claude_arguments']('claude-opus-5-5')]
+
+        def observe(run, argv):
+            return self.runtime._run_observed(
+                self.change, 'critic', run, argv, self.runtime._tool_env(state, 'critic'),
+                'synthetic input', observer / (run + '.jsonl'), observer / (run + '-last.json'),
+                observer / (run + '.stderr'))
+
+        with patch.dict(os.environ, {'VK_AI_TOKEN': token}):
+            observed = observe('valid-vk', command)
+            self.assertEqual(observed['exit_code'], 0)
+            self.assertEqual(Path(observed['raw_log']).read_text().strip(), 'PRIVATE_TOOL_FREE_CLIENT_OK')
+            self.assertEqual(observed['provider'], 'vk')
+            self.assertEqual(observed['provider_metadata']['api_model'], 'claude-opus-5-5')
+            self.assertTrue(self.runtime._provider_metadata_current(observed, self.change))
+            for file in (self.runtime._dir(self.change) / 'observations').glob('valid-vk*.json'):
+                self.assertNotIn(token, file.read_text())
+            self.assertFalse(list((self.runtime._dir(self.change) / 'private').glob('claude-*')))
+            with self.assertRaisesRegex(InterruptedError, 'did not publish'):
+                observe('wrong-model', [*command[:-1], 'claude-sonnet-5'])
+        with patch.dict(os.environ, {'VK_AI_TOKEN': ''}):
+            with self.assertRaisesRegex(ValueError, 'credential unavailable'):
+                observe('missing-token', command)
+
+    def test_claude_stream_requires_verified_model_and_no_tools(self):
+        from workflow_runtime import _FROZEN_HOST
+
+        parse = _FROZEN_HOST['claude_result']
+        model = 'claude-opus-5-5'
+        session = '00000000-0000-4000-8000-000000000001'
+        events = [
+            {'type': 'system', 'subtype': 'init', 'session_id': session,
+             'tools': [], 'mcp_servers': [], 'model': model},
+            {'type': 'assistant', 'session_id': session,
+             'message': {'model': model, 'content': [{'type': 'text', 'text': 'ok'}]}},
+            {'type': 'result', 'subtype': 'success', 'session_id': session, 'is_error': False,
+             'stop_reason': 'end_turn', 'modelUsage': {model: {}}, 'usage': {}, 'result': 'ok'},
+        ]
+        self.assertEqual(parse(events, model)['result'], 'ok')
+        for index, field, value in ((0, 'model', 'claude-sonnet-5-5'), (0, 'tools', ['Bash']),
+                                    (0, 'mcp_servers', ['remote']), (2, 'is_error', True),
+                                    (2, 'stop_reason', 'max_tokens'),
+                                    (2, 'modelUsage', {model: {}, 'claude-sonnet-5-5': {}})):
+            broken = copy.deepcopy(events)
+            broken[index][field] = value
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                parse(broken, model)
+        events[1]['message']['content'].append({'type': 'tool_use'})
+        with self.assertRaisesRegex(ValueError, 'unexpected Claude Code tool use'):
+            parse(events, model)
+
+    def test_provider_smokes_cover_all_pinned_providers(self):
+        from workflow_runtime import digest, sha
+
+        state = self.runtime._read(self.change)
+        state['models']['critic'] = 'claude-opus-5-5'
+        probe_log = self.f.root / 'synthetic-probe-log'
+        probe_log.write_text('synthetic observation')
+        self.runtime._save(self.change, state)
+        with (patch.object(self.runtime, '_provider_metadata_current', return_value=True),
+              patch('workflow_runtime.shutil.which', return_value=sys.executable)):
+            for actor, provider in (('producer', 'openai'), ('reviewer', 'deepseek'), ('critic', 'vk')):
+                self.assertFalse(self.runtime._smokes_current(state))
+                state['probes'].append({
+                    'provider': provider, 'actor': actor, 'test_only': False, 'exit_code': 0,
+                    'guard_command_observed': provider != 'vk', 'tool_free_verified': provider == 'vk',
+                    'native_denials_verified': True, 'fresh_session': True, 'policy_hash': digest(self.runtime._permissions(self.change, actor)),
+                    'binary_sha256': sha(sys.executable), 'raw_log': str(probe_log), 'log_sha256': sha(probe_log),
+                    'native_log': str(probe_log), 'native_log_sha256': sha(probe_log),
+                })
+            self.assertTrue(self.runtime._smokes_current(state))
+            state['probes'][-1]['provider'] = 'openai'
+            self.assertFalse(self.runtime._smokes_current(state))
 
     def test_receipt_subject_and_environment(self):
         """REQ-79-5: code/test/environment/log changes make applicable evidence stale."""

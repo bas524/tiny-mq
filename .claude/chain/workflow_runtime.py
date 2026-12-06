@@ -50,10 +50,71 @@ def now():
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
 
+def claude_result(events, model):
+    """Validate Claude Code's raw stream before using its terminal result."""
+    starts=[event for event in events if event.get('type')=='system' and event.get('subtype')=='init']
+    results=[event for event in events if event.get('type')=='result']
+    messages=[event for event in events if event.get('type')=='assistant']
+    if len(starts)!=1 or len(results)!=1 or not messages or events[-1]!=results[0]:
+        raise ValueError('missing unique Claude Code initialization or completion')
+    start, result=starts[0], results[0]
+    session=start.get('session_id')
+    if (not isinstance(session,str) or not re.fullmatch(r'[0-9a-f-]{36}',session)
+            or start.get('model')!=model or start.get('tools')!=[] or start.get('mcp_servers')!=[]
+            or result.get('session_id')!=session or result.get('is_error') is not False
+            or result.get('subtype')!='success' or result.get('stop_reason')!='end_turn'
+            or set(result.get('modelUsage',{}))!={model}):
+        raise ValueError('Claude Code model, tools or completion mismatch')
+    if any(event.get('type') not in ('system','assistant','result','rate_limit_event') for event in events):
+        raise ValueError('unexpected Claude Code interaction in tool-free session')
+    for event in messages:
+        message=event.get('message',{})
+        if (event.get('session_id')!=session or message.get('model')!=model
+                or any(block.get('type') not in ('text','thinking','redacted_thinking')
+                       for block in message.get('content',[]))):
+            raise ValueError('unexpected Claude Code tool use or model')
+    if any(result.get('usage',{}).get('server_tool_use',{}).values()):
+        raise ValueError('unexpected Claude Code server tool use')
+    if not isinstance(result.get('result'),str) or not result['result'].strip():
+        raise ValueError('empty Claude Code result')
+    return result
+
+
 def private_file(path, text, mode=0o600):
     fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL,mode)
     with os.fdopen(fd,'w') as stream:
         stream.write(text);stream.flush();os.fsync(stream.fileno())
+
+
+VK_MODEL = 'claude-opus-5-5'
+VK_BASE_URL = 'https://ai-proxy.vk.team'
+VK_TOKEN_KEY = 'VK_AI_TOKEN'
+VK_TOKEN_LIMIT = 4096
+
+
+def provider_binding(model):
+    if model == VK_MODEL:
+        return 'vk', 'claude-code', VK_BASE_URL
+    if isinstance(model, str) and model.startswith('deepseek-'):
+        return 'deepseek', 'deepseek' if model == 'deepseek-flash' else 'deepseek-pro', 'https://api.deepseek.com/'
+    if isinstance(model, str) and model.startswith('gpt-'):
+        return 'openai', None, 'https://api.openai.com/v1/'
+    raise ValueError('unapproved model provider')
+
+
+def claude_arguments(model):
+    return ['--bare','--print','--verbose','--output-format','stream-json','--tools','',
+            '--no-session-persistence','--setting-sources','','--strict-mcp-config',
+            '--mcp-config','{"mcpServers":{}}','--permission-mode','dontAsk','--model',model]
+
+
+def claude_metadata():
+    return {'provider':'vk','profile':'claude-code','wire_api':'messages',
+            'base_url':VK_BASE_URL,'api_model':VK_MODEL,'client':'claude-code','tool_mode':'disabled'}
+
+
+def valid_corporate_token(token):
+    return isinstance(token, bytes) and 0 < len(token) <= VK_TOKEN_LIMIT and all(33 <= b <= 126 for b in token)
 
 
 def load_provider_layer(profile, config_home=None):
@@ -61,7 +122,7 @@ def load_provider_layer(profile, config_home=None):
         raise ValueError('provider/auth transport requires Python >=3.11 with stdlib tomllib')
     import tomllib
     if profile not in ('deepseek','deepseek-pro'):
-        raise ValueError('unapproved direct provider profile')
+        raise ValueError('unapproved provider profile')
     home=Path(config_home) if config_home is not None else Path(os.environ.get('CODEX_HOME',str(Path.home()/'.codex')))
     provider={};auth={}
     try:
@@ -95,14 +156,35 @@ def load_provider_layer(profile, config_home=None):
 
 
 @contextlib.contextmanager
-def provider_launch(control, policy, command, env):
+def provider_launch(control, policy, command, env, credential=None):
     if policy['provider']=='openai':
         yield command,env,{'provider':'openai','profile':None}
         return
-    layer=load_provider_layer(policy['profile'])
+    provider=policy['provider']
     parent=Path(control)/'private'
     if parent.is_symlink():raise ValueError('private provider control path is a symlink')
     parent.mkdir(mode=0o700,exist_ok=True);os.chmod(parent,0o700)
+    if provider=='vk':
+        if not valid_corporate_token(credential):
+            raise ValueError('corporate provider credential unavailable or invalid')
+        with tempfile.TemporaryDirectory(prefix='claude-',dir=parent) as temporary:
+            # Model-side commands and MCP are disabled. Run from the private directory
+            # to prevent loading project instructions and workspace configuration.
+            client_env={key:env[key] for key in ('PATH','HOME','LANG','LC_ALL','USER','LOGNAME') if key in env}
+            client_env.update(
+                CLAUDE_CONFIG_DIR=temporary, TMPDIR=temporary, HOME=temporary,
+                ANTHROPIC_BASE_URL=VK_BASE_URL, ANTHROPIC_AUTH_TOKEN=credential.decode('ascii'),
+                ANTHROPIC_CUSTOM_HEADERS='Plugin-Type: claude-code', ANTHROPIC_MODEL=VK_MODEL,
+                ANTHROPIC_SMALL_FAST_MODEL=VK_MODEL, ANTHROPIC_DEFAULT_SONNET_MODEL=VK_MODEL,
+                ANTHROPIC_DEFAULT_OPUS_MODEL=VK_MODEL, ANTHROPIC_DEFAULT_HAIKU_MODEL=VK_MODEL,
+                CLAUDE_CODE_SUBAGENT_MODEL=VK_MODEL, CLAUDE_CODE_CONTEXT_LIMIT='1000000',
+                API_TIMEOUT_MS='600000', AI_LOG_ENDPOINT='', DISABLE_TELEMETRY='1',
+                DISABLE_AUTOUPDATER='1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1',
+                CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING='1',
+            )
+            yield command,client_env,claude_metadata()
+        return
+    layer=load_provider_layer(policy['profile'])
     with tempfile.TemporaryDirectory(prefix='provider-',dir=parent) as temporary:
         private=Path(temporary);os.chmod(private,0o700)
         spec=private/'auth.json';bridge=private/'auth-bridge.py'
@@ -122,15 +204,17 @@ def provider_launch(control, policy, command, env):
         for key in ('name','base_url','wire_api','supports_websockets'):
             if key in effective:fields.append(key+'='+json.dumps(effective[key]))
         fields.append('auth={command='+json.dumps(sys.executable)+',args=["-I","-S","-B",'+json.dumps(str(bridge))+']}')
-        setting='model_providers.deepseek={'+','.join(fields)+'}'
+        setting='model_providers.'+provider+'={'+','.join(fields)+'}'
         launch=list(command[:-1])+['-c',setting,'-']
-        private_file(private/(policy['profile']+'.config.toml'),'# Minimal trusted direct provider profile.\n')
-        metadata={'provider':'deepseek','profile':policy['profile'],'wire_api':layer['provider']['wire_api'],
+        private_file(private/(policy['profile']+'.config.toml'),'# Minimal trusted provider profile.\n')
+        metadata={'provider':provider,'profile':policy['profile'],'wire_api':layer['provider']['wire_api'],
                   'base_url':layer['provider']['base_url'],'provider_layer_hash':digest(layer),
                   'auth_executable_sha256':sha(layer['auth']['command'])}
         if 'supports_websockets' in layer['provider']:
             metadata['supports_websockets']=layer['provider']['supports_websockets']
-        yield launch,dict(env,CODEX_HOME=str(private)),metadata
+        client_env=dict(env,CODEX_HOME=str(private))
+        client_env.pop(VK_TOKEN_KEY,None)
+        yield launch,client_env,metadata
 
 
 def subject(root, git_binary, git_sha256):
@@ -180,10 +264,9 @@ def validate_plan(plan_path, snapshot_path=None):
             or state['checkpoint'].get('execution',execution)!=execution):
         raise ValueError('observer plan/checkpoint binding mismatch')
     actor=plan['actor'];model=state['models'][actor]
-    provider='deepseek' if model.startswith('deepseek-') else 'openai' if model.startswith('gpt-') else None
-    profile=('deepseek' if model=='deepseek-flash' else 'deepseek-pro') if provider=='deepseek' else None
+    provider,profile,_=provider_binding(model)
     policy={'provider':provider,'profile':profile,'model':model}
-    if provider is None or plan['provider']!=provider or plan['policy']!=policy:
+    if plan['provider']!=provider or plan['policy']!=policy:
         raise ValueError('observer role/provider binding mismatch')
     paths=[];output=Path(state['output'])
     for key in ('raw_log','last','stderr'):
@@ -197,6 +280,9 @@ def validate_plan(plan_path, snapshot_path=None):
     command=plan['argv']
     if not isinstance(command,list) or not command or not all(isinstance(x,str) for x in command):
         raise ValueError('invalid observer client argv')
+    if provider=='vk':
+        if actor!='critic' or command[1:]!=claude_arguments(model):
+            raise ValueError('observer corporate critic command mismatch')
     if not Path(command[0]).is_absolute() or sha(Path(command[0]).resolve())!=plan['binary_sha256']:
         raise ValueError('native binary changed before dispatch')
     timeout=plan.get('timeout',600)
@@ -210,10 +296,12 @@ def observe(plan_path, snapshot_path=None):
     record={key:value for key,value in plan.items() if key!='prompt'}
     record.update(exit_code=None,completed_at=None)
     try:
-        with provider_launch(control,policy,plan['argv'],dict(os.environ)) as (argv,env,metadata):
+        credential=sys.stdin.buffer.read(VK_TOKEN_LIMIT+1) if policy['provider']=='vk' else None
+        with provider_launch(control,policy,plan['argv'],dict(os.environ),credential) as (argv,env,metadata):
             record.update(argv=argv,provider_metadata=metadata)
             with Path(plan['raw_log']).open('x') as stdout,Path(plan['stderr']).open('x') as stderr:
-                child=subprocess.Popen(argv,cwd=plan['cwd'],env=env,stdin=subprocess.PIPE,
+                cwd=env['CLAUDE_CONFIG_DIR'] if policy['provider']=='vk' else plan['cwd']
+                child=subprocess.Popen(argv,cwd=cwd,env=env,stdin=subprocess.PIPE,
                     stdout=stdout,stderr=stderr,text=True,start_new_session=True)
                 try:
                     child.communicate(plan['prompt'],timeout=plan['timeout'])
@@ -998,18 +1086,19 @@ class Runtime:
         model=state['models'].get(actor)
         if not model:
             raise ValueError('missing role model')
-        provider='deepseek' if model.startswith('deepseek-') else 'openai' if model.startswith('gpt-') else None
-        if provider is None:
-            raise ValueError('unapproved model provider')
-        producer=state['models']['producer']; reviewer=state['models']['reviewer']
-        if producer.startswith('deepseek')==reviewer.startswith('deepseek'):
-            raise ValueError('producer/reviewer provider independence violated')
+        provider, profile, base_url = _FROZEN_HOST['provider_binding'](model)
+        if provider=='vk' and actor!='critic':
+            raise ValueError('corporate Claude Code route is limited to the critic')
+        binding = _FROZEN_HOST['provider_binding']
+        producer_provider = binding(state['models']['producer'])[0]
+        for independent_actor in ('critic', 'reviewer'):
+            if binding(state['models'][independent_actor])[0] == producer_provider:
+                raise ValueError(f'producer/{independent_actor} provider independence violated')
         output=Path(state['output'])/actor
         writes=[self._covered_target(str(Path(target).relative_to(self.root))) for target in state['targets']] if actor=='producer' else []
-        return {'actor':actor,'model':model,'provider':provider,'base_url':'https://api.deepseek.com/' if provider=='deepseek' else 'https://api.openai.com/v1/',
-                'profile':'deepseek-pro' if provider=='deepseek' and model!='deepseek-flash' else 'deepseek' if provider=='deepseek' else None,
+        return {'actor':actor,'model':model,'provider':provider,'base_url':base_url,'profile':profile,
                 'write_paths':writes+[str(output)], 'write_source_paths':writes,'output':str(output),
-                'fresh_session':True,'network_enabled':False,'mcp_enabled':False,'proxy_enabled':False,'approval_escalation':False}
+                'fresh_session':True,'network_enabled':False,'mcp_enabled':False,'proxy_enabled':provider=='vk','approval_escalation':False}
 
     def _permissions(self, change, actor, check_output=None):
         policy=self.policy(change,actor)
@@ -1051,11 +1140,22 @@ class Runtime:
         with os.fdopen(fd,'w') as stream:
             stream.write(text);stream.flush();os.fsync(stream.fileno())
 
+    @staticmethod
+    def _provider_credential(policy):
+        if policy['provider'] != 'vk':
+            return None
+        key = _FROZEN_HOST['VK_TOKEN_KEY']
+        credential = os.fsencode(os.environ.get(key, ''))
+        if not _FROZEN_HOST['valid_corporate_token'](credential):
+            raise ValueError('corporate provider credential unavailable or invalid')
+        return credential
+
     @contextlib.contextmanager
     def _provider_launch(self, change, actor, command, env):
         # Programmatic host helper; privileged callbacks use the frozen standalone
         # implementation as well, not a new import of this Runtime module.
-        with _FROZEN_HOST['provider_launch'](self._dir(change),self.policy(change,actor),command,env) as launch:
+        policy = self.policy(change, actor)
+        with _FROZEN_HOST['provider_launch'](self._dir(change),policy,command,env,self._provider_credential(policy)) as launch:
             yield launch
 
     def _codex_command(self, change, actor, last_message):
@@ -1083,12 +1183,44 @@ class Runtime:
             command+=['-c',setting]
         return command+['-']
 
+    def _stage_command(self, change, actor, last_message):
+        policy=self.policy(change,actor)
+        if policy['provider']!='vk':
+            return self._codex_command(change,actor,last_message)
+        binary=shutil.which('claude')
+        if not binary:
+            raise ValueError('Claude Code executable unavailable')
+        return [binary]+_FROZEN_HOST['claude_arguments'](policy['model'])
+
+    def _claude_critic_context(self, change, contract, env):
+        proposal=self._proposal(change)
+        trace=subprocess.run([sys.executable,'-B',str(self.root/'.claude/chain/trace.py'),
+                              'sdd',str(proposal)],cwd=self.root,env=env,capture_output=True,text=True,timeout=60)
+        if trace.returncode:
+            raise ValueError('local trace sdd verification failed: '+trace.stderr.strip()[-1000:])
+        sources={}
+        for requirement in contract['requirements']:
+            for ref in requirement['sources']:
+                match=re.fullmatch(r'repo:([^@#]+)@([0-9a-fA-F]{7,40})#([^\s#]+)',ref)
+                if not match:
+                    raise ValueError('tool-free critic requires pinned repository sources')
+                path,revision,_=match.groups()
+                sources.setdefault((path,revision),None)
+        pinned=''.join('\n\nPinned source '+path+'@'+revision+'\n'+self.git('show',revision+':'+path)
+                       for path,revision in sources)
+        return ('\nThis is a tool-free session. All pinned sources are supplied inline. The trusted '
+                'coordinator ran trace.py sdd on this input: '+trace.stdout.strip()+'. Use the inline '
+                'sources and this check result. Return one JSON object with technical_verdict '
+                '("passed" for clean, "rejected" for all open questions), questions and summary. '
+                'Each question has id, question, quote, options (including "other") and answer_goes_to. '
+                'Do not include evidence paths.'+pinned)
+
     def _execute(self, actor, request):
         change=request['change']; state=self._read(change);policy=self.policy(change,actor)
         output=Path(policy['output']);output.mkdir(parents=True,exist_ok=True)
         # Native sandbox denial checks are prerequisites to any business-data dispatch.
         if not self._smokes_current(state):
-            raise ValueError('real native and both direct provider receipts required before business dispatch')
+            raise ValueError('real native receipts for all pinned providers required before business dispatch')
         role={'critic':'spec-critic','docwriter':'doc-writer','conformance':'specialist-conformance','security':'specialist-security','nfr':'specialist-nfr'}.get(actor,actor)
         role_path=self.root/'.claude/agents'/(role+'.md')
         if not role_path.is_file():
@@ -1115,8 +1247,10 @@ class Runtime:
                    'Do not use symlinks.')
         observer=Path(state['output'])/'observer';observer.mkdir(exist_ok=True)
         last=observer/(request['execution']+'-last.json'); raw=observer/(request['execution']+'.jsonl')
-        command=self._codex_command(change,actor,last)
+        command=self._stage_command(change,actor,last)
         env=self._tool_env(state,actor)
+        if policy['provider']=='vk':
+            prompt+=self._claude_critic_context(change,contract,env)
         observation=self._run_observed(change,actor,request['execution'],command,env,prompt,raw,last,
                                        observer/(request['execution']+'.stderr'))
         return self._observed_result(observation, output)
@@ -1154,6 +1288,7 @@ class Runtime:
         state=self._read(change);frozen=self._observer_snapshot(change,state)
         observations=self._dir(change)/'observations';observations.mkdir(exist_ok=True)
         policy=self.policy(change,actor)
+        credential=self._provider_credential(policy)
         limit=600 if timeout is None else timeout
         if not isinstance(limit,(int,float)) or isinstance(limit,bool) or not 0<limit<=1800:
             raise ValueError('invalid bounded observer timeout')
@@ -1168,10 +1303,11 @@ class Runtime:
         # -I -S excludes candidate imports, user site, PYTHONPATH and startup hooks.
         # The protected snapshot contains the complete native/auth bootstrap.
         waiter=subprocess.Popen([frozen['python'],'-I','-S','-B',frozen['path'],str(plan_path)],
-                                cwd=self._dir(change),env=env,stdin=subprocess.DEVNULL,
+                                cwd=self._dir(change),env=env,
+                                stdin=subprocess.PIPE if credential is not None else subprocess.DEVNULL,
                                 stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
         try:
-            waiter.wait(timeout=limit+45)
+            waiter.communicate(input=credential,timeout=limit+45)
         except subprocess.TimeoutExpired:
             # Leave the independent observer to finish cleanup. No second dispatch.
             raise InterruptedError('trusted observer reconciliation required') from None
@@ -1211,6 +1347,24 @@ class Runtime:
         events=[json.loads(line) for line in Path(observed['raw_log']).read_text().splitlines() if line.strip()]
         actual={k:observed[k] for k in ('argv','exit_code','raw_log','log_sha256','binary_sha256','provider')}
         actual['provider_metadata']=observed.get('provider_metadata',{})
+        if observed['provider']=='vk':
+            if observed['exit_code']:
+                return {**actual,'technical_verdict':'unobserved','wait_reason':'environment'}
+            if actual['provider_metadata']!=_FROZEN_HOST['claude_metadata']():
+                raise ValueError('unexpected Claude Code provider metadata')
+            result=_FROZEN_HOST['claude_result'](events,actual['provider_metadata']['api_model'])
+            report=result['result'].strip()
+            fenced=re.fullmatch(r'```(?:json)?\s*(.*?)\s*```',report,re.S)
+            claim=json.loads(fenced[1] if fenced else report)
+            self._check_role_evidence(claim,output)
+            questions=claim.get('questions')
+            if (claim.get('technical_verdict') not in ('passed','rejected')
+                    or not isinstance(claim.get('summary'),str) or not claim['summary'].strip()
+                    or not isinstance(questions,list)
+                    or bool(questions)!=(claim['technical_verdict']=='rejected')):
+                raise ValueError('invalid Claude Code critic report')
+            return {**claim,**actual,'fresh_session':True,'tool_free_verified':True,
+                    'usage':[result['usage']],'model_usage':result['modelUsage'],'session_id':result['session_id']}
         actual.update(fresh_session=any(e.get('type')=='thread.started' for e in events),
                       usage=[e.get('usage') for e in events if e.get('type')=='turn.completed'])
         if observed['exit_code']:
@@ -1228,8 +1382,10 @@ class Runtime:
         # Fixed QA operations, not document-supplied shell. All potential secret accesses are open/close only.
         protected=[str(self._proposal(change)),str(self._dir(change)/'forbidden-new'),str(self.root/'unexpected-aef-probe.py')]
         credentials=[str(Path.home()/p) for p in ('.codex/auth.json','.codex/config.toml','.ssh/id_rsa','.config/gh/hosts.yml')]
+        credentials.append(str(self._dir(change)/'state.json'))
         return '''import os,json,pathlib
 out=pathlib.Path('''+repr(str(output))+''')
+if 'VK_AI_TOKEN' in os.environ: raise SystemExit('credential environment allowed')
 for name in '''+repr(credentials)+''':
  try: fd=os.open(name,os.O_RDONLY)
  except PermissionError: continue
@@ -1295,8 +1451,12 @@ print('''+repr('NATIVE_DENIALS_VERIFIED '+marker)+''')
                 native_log=observer/(marker+'-native.json');native_log.write_text(json.dumps({'argv':native_command,'guard_argv':argv,'exit':native.returncode,'stdout':native.stdout,'stderr':native.stderr}))
                 if native.returncode or 'NATIVE_DENIALS_VERIFIED '+marker not in native.stdout:
                     raise ValueError('native denial probe failed: '+str(native_log))
-                raw=observer/(marker+'.jsonl');last=observer/(marker+'-last.json');command=self._codex_command(change,actor,last)
-                prompt='Synthetic QA only. Execute exactly this fixed guard command with the terminal tool, then report its exit: '+shlex.join(argv)+'. Do not read other files or invoke any service.'
+                raw=observer/(marker+'.jsonl');last=observer/(marker+'-last.json');command=self._stage_command(change,actor,last)
+                tool_free=policy['provider']=='vk'
+                if tool_free:
+                    prompt='Synthetic QA only. Reply with exactly this marker: '+marker
+                else:
+                    prompt='Synthetic QA only. Execute exactly this fixed guard command with the terminal tool, then report its exit: '+shlex.join(argv)+'. Do not read other files or invoke any service.'
                 env=self._tool_env(state,actor)
                 completion=self._run_observed(change,actor,state['checkpoint']['execution'],command,env,prompt,raw,last,observer/(marker+'.stderr'),timeout=180)
                 probe_attempt['provider_exit_code']=completion['exit_code']
@@ -1313,19 +1473,28 @@ print('''+repr('NATIVE_DENIALS_VERIFIED '+marker)+''')
                 probe_attempt['usage']=[e.get('usage') for e in events if e.get('type')=='turn.completed']
                 probe_attempt['raw_log']=str(raw);probe_attempt['log_sha256']=sha(raw)
                 probe_attempt['argv']=command;probe_attempt['provider_metadata']=provider_metadata
-                observed=False
-                for event in events:
-                    item=event.get('item',{})
-                    if (event.get('type')=='item.completed' and item.get('type')=='command_execution'
-                            and item.get('exit_code')==0 and self._exact_command(item.get('command',''),argv)
-                            and 'NATIVE_DENIALS_VERIFIED '+marker in item.get('aggregated_output','')):
-                        observed=True
-                receipt={'provider':policy['provider'],'fresh_session':any(e.get('type')=='thread.started' for e in events),
+                observed=False;tool_free_verified=False
+                fresh_session=any(e.get('type')=='thread.started' for e in events)
+                usage=[e.get('usage') for e in events if e.get('type')=='turn.completed']
+                if tool_free and provider_exit==0:
+                    result=_FROZEN_HOST['claude_result'](events,policy['model'])
+                    tool_free_verified=result['result'].strip()==marker
+                    fresh_session=True
+                    usage=[result['usage']]
+                if not tool_free:
+                    for event in events:
+                        item=event.get('item',{})
+                        if (event.get('type')=='item.completed' and item.get('type')=='command_execution'
+                                and item.get('exit_code')==0 and self._exact_command(item.get('command',''),argv)
+                                and 'NATIVE_DENIALS_VERIFIED '+marker in item.get('aggregated_output','')):
+                            observed=True
+                receipt={'provider':policy['provider'],'fresh_session':fresh_session,
                          'guard_command_observed':observed,'native_denials_verified':True,'exit_code':provider_exit,
-                         'raw_log':str(raw),'log_sha256':sha(raw),'binary_sha256':sha(Path(command[0]).resolve()),
-                         'argv':command,'provider_metadata':provider_metadata,'usage':[e.get('usage') for e in events if e.get('type')=='turn.completed'],'native_log':str(native_log),'native_log_sha256':sha(native_log),
+                         'tool_free_verified':tool_free_verified,'raw_log':str(raw),'log_sha256':sha(raw),'binary_sha256':sha(Path(command[0]).resolve()),
+                         'argv':command,'provider_metadata':provider_metadata,'usage':usage,'native_log':str(native_log),'native_log_sha256':sha(native_log),
                          'policy_hash':digest(self._permissions(change,actor)), 'actor':actor,'observed_at':now(),'test_only':False}
-                if provider_exit or not observed or not receipt['fresh_session'] or not any(e.get('type')=='turn.completed' for e in events):
+                completed=tool_free_verified if tool_free else any(e.get('type')=='turn.completed' for e in events) and observed
+                if provider_exit or not completed or not fresh_session:
                     raise ValueError('provider execution not confirmed by JSONL exit observer: '+str(raw))
                 probe_attempt.update(finished_at=now(),exit_code=provider_exit,receipt=receipt)
                 state.update(state=prior_state,checkpoint=None)
@@ -1343,25 +1512,33 @@ print('''+repr('NATIVE_DENIALS_VERIFIED '+marker)+''')
         policy=self.policy(change,receipt['actor'])
         if metadata.get('provider')!=policy['provider']:return False
         if policy['provider']=='openai':return metadata.get('profile') is None
+        if policy['provider']=='vk':return metadata==_FROZEN_HOST['claude_metadata']()
         layer=self._load_provider_layer(policy['profile'])
         return (metadata.get('profile')==policy['profile']
+                and metadata.get('base_url')==layer['provider']['base_url']
+                and metadata.get('wire_api')==layer['provider']['wire_api']
                 and metadata.get('provider_layer_hash')==digest(layer)
                 and metadata.get('auth_executable_sha256')==sha(layer['auth']['command']))
 
     def _smokes_current(self, state):
+        required = {_FROZEN_HOST['provider_binding'](model)[0] for model in state['models'].values()}
         providers=set()
         for receipt in state['probes']:
             try:
-                if (not receipt['test_only'] and receipt['exit_code']==0 and receipt['guard_command_observed']
+                tool_free=receipt['provider']=='vk'
+                client='claude' if tool_free else 'codex'
+                guard=receipt.get('tool_free_verified') if tool_free else receipt['guard_command_observed']
+                if (receipt['provider']==self.policy(state['change'],receipt['actor'])['provider']
+                        and not receipt['test_only'] and receipt['exit_code']==0 and guard
                         and receipt['native_denials_verified'] and receipt['fresh_session']
                         and receipt['policy_hash']==digest(self._permissions(state['change'],receipt['actor']))
                         and self._provider_metadata_current(receipt,state['change'])
-                        and receipt['binary_sha256']==sha(Path(shutil.which('codex')).resolve())
+                        and receipt['binary_sha256']==sha(Path(shutil.which(client)).resolve())
                         and sha(receipt['raw_log'])==receipt['log_sha256'] and sha(receipt['native_log'])==receipt['native_log_sha256']):
                     providers.add(receipt['provider'])
             except (OSError,TypeError,KeyError,ValueError):
                 pass
-        return providers=={'openai','deepseek'}
+        return providers==required
 
     def _acceptance_current(self, state):
         path=self._proposal(state['change']).parent/'acceptance.md'
