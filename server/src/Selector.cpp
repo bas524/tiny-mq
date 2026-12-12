@@ -252,21 +252,18 @@ Value logical(const Value& left, const Value& right, bool shortCircuitValue) {
 Value propertyValue(const Message& message, const std::string& name) {
   const auto* property = message.findProperty(name);
   if (!property) return {};
-  auto extract = [&]<class Stored, class Result>() -> std::optional<Value> {
-    if (const auto* value = Poco::AnyCast<Stored>(property)) {
-      if (value->isNull()) return Value{};
-      return Value(static_cast<Result>(value->value()));
-    }
-    return std::nullopt;
+  auto extract = []<class Result, class Stored>(const Stored* value) -> Value {
+    if (value->isNull()) return {};
+    return Value(static_cast<Result>(value->value()));
   };
-  if (auto v = extract.template operator()<property::Int, int32_t>()) return *v;
-  if (auto v = extract.template operator()<property::String, std::string_view>()) return *v;
-  if (auto v = extract.template operator()<property::Long, int64_t>()) return *v;
-  if (auto v = extract.template operator()<property::Bool, bool>()) return *v;
-  if (auto v = extract.template operator()<property::Byte, int32_t>()) return *v;
-  if (auto v = extract.template operator()<property::Short, int32_t>()) return *v;
-  if (auto v = extract.template operator()<property::Double, double>()) return *v;
-  if (auto v = extract.template operator()<property::Float, float>()) return *v;
+  if (const auto* v = Poco::AnyCast<property::Int>(property)) return extract.operator()<int32_t>(v);
+  if (const auto* v = Poco::AnyCast<property::String>(property)) return extract.operator()<std::string_view>(v);
+  if (const auto* v = Poco::AnyCast<property::Long>(property)) return extract.operator()<int64_t>(v);
+  if (const auto* v = Poco::AnyCast<property::Bool>(property)) return extract.operator()<bool>(v);
+  if (const auto* v = Poco::AnyCast<property::Byte>(property)) return extract.operator()<int32_t>(v);
+  if (const auto* v = Poco::AnyCast<property::Short>(property)) return extract.operator()<int32_t>(v);
+  if (const auto* v = Poco::AnyCast<property::Double>(property)) return extract.operator()<double>(v);
+  if (const auto* v = Poco::AnyCast<property::Float>(property)) return extract.operator()<float>(v);
   return Incompatible{};
 }
 
