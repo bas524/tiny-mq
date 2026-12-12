@@ -1,8 +1,13 @@
 #include "BrokerServer.h"
+#include "Connection.h"
+#include "Exchange.h"
+#include "TextMessage.h"
 #include "StompCodec.h"
 #include "StompConnection.h"
 
 #include <Poco/Exception.h>
+#include <Poco/Environment.h>
+#include <Poco/TemporaryFile.h>
 #include <Poco/Net/NetException.h>
 #include <Poco/Net/SocketAddress.h>
 #include <Poco/Timespan.h>
@@ -11,19 +16,31 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
 #include <ctime>
+#include <filesystem>
 #include <future>
 #include <iostream>
 #include <limits>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 #if !defined(_WIN32)
 #include <sys/resource.h>
 #endif
+
+namespace tiny_mq::internal {
+void observeCommitPreparation(const std::function<void()>* observer);
+}
 
 namespace {
 
@@ -1550,6 +1567,1599 @@ TEST(WireContractTest, WireConnectionBoundary) {
     ASSERT_NO_FATAL_FAILURE(checkBoundaryStress());
 }
 
+// REQ-73-2. The test peer uses the published bytes, without the broker's codec.
+constexpr auto operationsCaps = "framing-v1,operations-v1"sv;
+constexpr auto service = "/_tinymq/operations-v1/results"sv;
+constexpr auto commands = "/_tinymq/operations-v1/commands"sv;
+constexpr auto serviceId = "operations-v1-results"sv;
+constexpr auto mediaType = "application/vnd.tinymq.operations-v1"sv;
+constexpr auto normalRole = "client"sv;
+
+void wireRequire(bool test, std::string_view detail) {
+    if (!test) {
+        throw std::runtime_error(std::string(detail));
+    }
+}
+
+using WireFields = std::initializer_list<std::pair<unsigned char, std::string>>;
+
+void appendBig(std::string& target, std::uint64_t value, unsigned count) {
+    while (count > 0) {
+        --count;
+        target.push_back(static_cast<char>((value >> (8 * count)) & 255));
+    }
+}
+
+std::string tagged(unsigned char tag, std::uint64_t value, unsigned count) {
+    std::string result(1, static_cast<char>(tag));
+    appendBig(result, value, count);
+    return result;
+}
+
+std::string sizedTag(unsigned char tag, std::string_view bytes) {
+    auto out = tagged(tag, bytes.size(), 4);
+    out.append(bytes);
+    return out;
+}
+
+std::string stringTag(std::string_view bytes) { return sizedTag(8, bytes); }
+std::string intTag(std::int32_t n) { return tagged(4, static_cast<std::uint32_t>(n), 4); }
+std::string longTag(std::int64_t n) { return tagged(5, static_cast<std::uint64_t>(n), 8); }
+std::string listTag(std::span<const std::string> items) {
+    auto out = tagged(11, items.size(), 2);
+    for (const auto& item : items) {
+        out += item;
+    }
+    return out;
+}
+
+std::string listTag(std::initializer_list<std::string> items) {
+    return listTag(std::span(items.begin(), items.size()));
+}
+
+std::string tmq(WireFields entries = {}) {
+    std::string result = "TMQ1";
+    appendBig(result, entries.size(), 2);
+    for (const auto& [key, value] : entries) {
+        result.push_back(static_cast<char>(key));
+        result += value;
+    }
+    return result;
+}
+
+std::string wireMap(std::initializer_list<std::pair<std::string_view, std::string>> entries = {}) {
+    std::string result;
+    appendBig(result, entries.size(), 2);
+    for (const auto& [name, value] : entries) {
+        appendBig(result, name.size(), 4);
+        result.append(name);
+        result += value;
+    }
+    return result;
+}
+
+std::string envelope(unsigned char kind, std::string_view value = {}, WireFields fields = {},
+                     std::string properties = wireMap()) {
+    auto result = tmq(fields);
+    result += properties;
+    result.push_back(static_cast<char>(kind));
+    result.append(value);
+    return sizedTag(13, result);
+}
+
+std::string wireText(std::string_view value) { return envelope(1, stringTag(value)); }
+
+class WireValueReader {
+public:
+    explicit WireValueReader(std::string_view data) : data_(data) {}
+
+    std::string_view take(std::size_t size) {
+        wireRequire(size <= data_.size(), "truncated TMQ1");
+        const auto value = data_.substr(0, size);
+        data_.remove_prefix(size);
+        return value;
+    }
+
+    std::uint64_t number(unsigned count) {
+        std::uint64_t value = 0;
+        for (const unsigned char byte : take(count)) {
+            value = (value << 8) | byte;
+        }
+        return value;
+    }
+
+    std::string_view value() {
+        const auto first = data_;
+        const auto tag = number(1);
+        if (tag == 8 || tag == 9 || tag == 13) {
+            take(static_cast<std::size_t>(number(4)));
+        } else if (tag == 11) {
+            const auto count = number(2);
+            for (std::uint64_t i = 0; i < count; ++i) {
+                value();
+            }
+        } else if (tag == 12) {
+            map();
+        } else {
+            constexpr std::array<unsigned, 11> sizes{0, 1, 1, 2, 4, 8, 4, 8, 0, 0, 2};
+            wireRequire(tag < sizes.size(), "unknown TMQ1 tag");
+            take(sizes.at(static_cast<std::size_t>(tag)));
+        }
+        return first.substr(0, first.size() - data_.size());
+    }
+
+    void map() {
+        const auto count = number(2);
+        for (std::uint64_t i = 0; i < count; ++i) {
+            take(static_cast<std::size_t>(number(4)));
+            value();
+        }
+    }
+
+    std::map<unsigned, std::string_view> entries() {
+        wireRequire(take(4) == "TMQ1", "bad message magic");
+        const auto count = number(2);
+        std::map<unsigned, std::string_view> fields;
+        for (std::uint64_t i = 0; i < count; ++i) {
+            const auto key = static_cast<unsigned>(number(1));
+            wireRequire(!fields.contains(key), "duplicate returned TMQ1 key");
+            fields.emplace(key, value());
+        }
+        return fields;
+    }
+
+    std::string_view remaining() const { return data_; }
+
+private:
+    std::string_view data_;
+};
+
+std::string wireString(std::string_view field) {
+    WireValueReader decoder(field);
+    wireRequire(decoder.number(1) == 8, "expected string tag");
+    const auto content = decoder.take(static_cast<std::size_t>(decoder.number(4)));
+    wireRequire(decoder.remaining().empty(), "trailing string data");
+    return std::string(content);
+}
+
+std::string wireValue(std::string_view record, unsigned key) {
+    WireValueReader decoder(record);
+    auto fields = decoder.entries();
+    wireRequire(decoder.remaining().empty(), "trailing TMQ1");
+    return std::string(fields.at(key));
+}
+
+struct MessageBody {
+    explicit MessageBody(std::string_view field) {
+        WireValueReader decoder(field);
+        wireRequire(decoder.number(1) == 13, "expected envelope tag");
+        const auto bytes = decoder.take(static_cast<std::size_t>(decoder.number(4)));
+        wireRequire(decoder.remaining().empty(), "trailing envelope data");
+        WireValueReader envelopeReader(bytes);
+        headers = envelopeReader.entries();
+        envelopeReader.map();
+        kind = static_cast<unsigned>(envelopeReader.number(1));
+        payload = envelopeReader.remaining();
+    }
+
+    std::map<unsigned, std::string_view> headers;
+    unsigned kind = 0;
+    std::string_view payload;
+};
+
+std::string receivedText(std::string_view message) {
+    const auto env = wireValue(message, 2);
+    MessageBody decoded(env);
+    wireRequire(decoded.kind == 1, "expected TextMessage");
+    return wireString(decoded.payload);
+}
+
+struct PeerFrame {
+    std::string command;
+    std::map<std::string, std::string, std::less<>> headers;
+    std::string body;
+    std::string raw;
+
+    std::string get(std::string_view name) const {
+        const auto found = headers.find(name);
+        return found == headers.end() ? "" : found->second;
+    }
+
+    std::string diagnostic() const {
+        return command + (get("message").empty() ? "" : " " + get("message"));
+    }
+};
+
+std::string unescapePeerHeader(std::string_view value) {
+    std::string result;
+    while (!value.empty()) {
+        const char next = value.front();
+        value.remove_prefix(1);
+        if (next != '\\') {
+            result.push_back(next);
+            continue;
+        }
+        wireRequire(!value.empty(), "incomplete STOMP escape");
+        const char escaped = value.front();
+        value.remove_prefix(1);
+        switch (escaped) {
+        case 'c': result.push_back(':'); break;
+        case 'n': result.push_back('\n'); break;
+        case 'r': result.push_back('\r'); break;
+        case '\\': result.push_back('\\'); break;
+        default: wireRequire(false, "unexpected STOMP escape");
+        }
+    }
+    return result;
+}
+
+struct RequiredOperationsUnsupported : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+class OperationsPeer {
+public:
+    explicit OperationsPeer(std::uint16_t port) {
+        auto peer = connectPeer(port);
+        wireRequire(peer.has_value(), "cannot connect loopback peer");
+        socket = std::move(*peer);
+    }
+
+    void write(std::string_view data) {
+        wireRequire(writePeer(socket, data), "failed to send STOMP frame");
+    }
+
+    PeerFrame read() {
+        PeerFrame result;
+        const auto deadline = std::chrono::steady_clock::now() + kWait;
+        do {
+            result.command = readLine(deadline);
+        } while (result.command.empty());
+        result.raw = result.command + '\n';
+        for (;;) {
+            const auto line = readLine(deadline);
+            result.raw += line + '\n';
+            if (line.empty()) {
+                break;
+            }
+            const auto split = line.find(':');
+            wireRequire(split != std::string::npos, "invalid STOMP header");
+            result.headers.emplace(unescapePeerHeader(std::string_view(line).substr(0, split)),
+                                   unescapePeerHeader(std::string_view(line).substr(split + 1)));
+        }
+        if (result.headers.contains("content-length")) {
+            const auto length = result.get("content-length");
+            std::size_t size = 0;
+            const auto parsed = std::from_chars(length.data(), length.data() + length.size(), size);
+            wireRequire(parsed.ec == std::errc{} && parsed.ptr == length.data() + length.size() &&
+                size <= 65536, "invalid returned content-length");
+            result.body = extract(size, deadline);
+            wireRequire(extract(1, deadline).front() == '\0', "missing STOMP frame terminator");
+        } else {
+            result.body = through('\0', deadline);
+        }
+        result.raw += result.body;
+        result.raw.push_back('\0');
+        return result;
+    }
+
+    std::string take(std::size_t count) {
+        return extract(count, std::chrono::steady_clock::now() + kWait);
+    }
+
+    void prepend(std::string_view prefix) { buffer_.insert(0, prefix); }
+
+    void expectEof() {
+        wireRequire(buffer_.empty(), "unexpected frame data before EOF");
+        char value{};
+        wireRequire(readPeer(socket, &value, 1, std::chrono::steady_clock::now() + kWait) == 0,
+                    "expected immediate protocol close");
+    }
+
+    PeerFrame connect(std::string_view required = "operations-v1",
+                      std::string_view offered = operationsCaps,
+                      std::string_view heartbeat = {}) {
+        std::string headers;
+        if (!offered.empty()) {
+            headers = "x-tinymq-capabilities:" + std::string(offered) + "\n";
+        }
+        if (!required.empty()) {
+            headers += "x-tinymq-required-capabilities:" + std::string(required) + "\n";
+        }
+        if (!heartbeat.empty()) {
+            headers += "heart-beat:" + std::string(heartbeat) + "\n";
+        }
+        write(handshake(headers));
+        return read();
+    }
+
+    void negotiate(std::string_view heartbeat = {}) {
+        const auto result = connect("operations-v1", operationsCaps, heartbeat);
+        if (result.diagnostic() == "ERROR capability") {
+            throw RequiredOperationsUnsupported("operations-v1 required: expected CONNECTED framing-v1,operations-v1, observed ERROR capability");
+        }
+        wireRequire(result.command == "CONNECTED" && result.get("x-tinymq-capabilities") == operationsCaps,
+            "operations-v1 required: expected CONNECTED framing-v1,operations-v1, observed " + result.diagnostic());
+    }
+
+    static std::string serviceSubscription(std::string_view id = serviceId,
+                                           std::string_view ack = "auto", std::string_view rid = "subscribe") {
+        std::string headers = "destination:" + std::string(service) + "\n";
+        if (!id.empty()) {
+            headers += "id:" + std::string(id) + "\n";
+        }
+        if (!ack.empty()) {
+            headers += "ack:" + std::string(ack) + "\n";
+        }
+        if (!rid.empty()) {
+            headers += "receipt:" + std::string(rid) + "\n";
+        }
+        return frame("SUBSCRIBE", headers);
+    }
+
+    void subscribe() {
+        write(serviceSubscription());
+        verifyReceipt(read(), "subscribe");
+    }
+
+    void start(std::string_view heartbeat = {}) {
+        negotiate(heartbeat);
+        subscribe();
+    }
+
+    static void verifyReceipt(const PeerFrame& response, std::string_view id) {
+        wireRequire(response.command == "RECEIPT" && response.get("receipt-id") == id &&
+            response.body.empty(), "expected RECEIPT for " + std::string(id) + ", observed " + response.diagnostic());
+    }
+
+    std::string makeId() { return "r" + std::to_string(++request_); }
+
+    static std::string requestFrame(std::string_view operation, std::string_view sid,
+                                    std::string_view payload, std::string_view id,
+                                    std::string_view extra = {}, bool withType = true, bool withLength = true) {
+        std::string headers = "destination:" + std::string(commands) + "\nreceipt:" + std::string(id) + "\n";
+        if (!operation.empty()) {
+            headers += "x-tinymq-operation:" + std::string(operation) + "\n";
+        }
+        if (!sid.empty()) {
+            headers += "x-tinymq-session:" + std::string(sid) + "\n";
+        }
+        if (withType) {
+            headers += "content-type:" + std::string(mediaType) + "\n";
+        }
+        if (withLength) {
+            headers += "content-length:" + std::to_string(payload.size()) + "\n";
+        }
+        headers.append(extra);
+        return frame("SEND", headers, payload);
+    }
+
+    std::string send(std::string_view operation, std::string_view sid, WireFields args = {}) {
+        const auto id = makeId();
+        write(requestFrame(operation, sid, tmq(args), id));
+        return id;
+    }
+
+    void verifyMessage(const PeerFrame& result, std::string_view id) {
+        wireRequire(result.command == "MESSAGE" && result.get("x-tinymq-command-id") == id &&
+            result.get("destination") == service && result.get("subscription") == serviceId &&
+            result.get("content-type") == mediaType && result.get("content-length") == std::to_string(result.body.size()) &&
+            !result.headers.contains("ack"), "invalid MESSAGE envelope for " + std::string(id));
+        const auto mid = result.get("message-id");
+        wireRequire(!mid.empty() && messageIds_.insert(mid).second, "stale or missing MESSAGE id");
+    }
+
+    PeerFrame terminal(std::string_view id, std::string_view expected = "ok") {
+        auto result = read();
+        verifyMessage(result, id);
+        wireRequire(result.get("x-tinymq-result") == expected, "expected " + std::string(expected) +
+            " for " + std::string(id) + ", observed " + result.get("x-tinymq-result"));
+        if (expected != "ok") {
+            wireRequire(result.body == tmq(), "failed operation has a nonempty result");
+        }
+        return result;
+    }
+
+    PeerFrame finish(std::string_view id, std::string_view expected = "ok") {
+        verifyReceipt(read(), id);
+        return terminal(id, expected);
+    }
+
+    PeerFrame call(std::string_view operation, std::string_view sid = {}, WireFields args = {},
+                   std::string_view expected = "ok") {
+        const auto id = send(operation, sid, args);
+        auto result = finish(id, expected);
+        if (expected == "ok" && !sid.empty()) {
+            wireRequire(result.get("x-tinymq-session") == sid, "result addressed the wrong session");
+        }
+        return result;
+    }
+
+    std::string session(std::string_view mode = normalRole) {
+        const auto result = call("SESSION_OPEN", {}, {{1, stringTag(mode)}});
+        const auto sid = result.get("x-tinymq-session");
+        wireRequire(!sid.empty(), "missing new session handle");
+        return sid;
+    }
+
+    PeerFrame destination(std::string_view sid, std::string_view kind, std::string_view name = {}) {
+        return name.empty() ? call("DESTINATION_OPEN", sid, {{1, stringTag(kind)}})
+            : call("DESTINATION_OPEN", sid, {{1, stringTag(kind)}, {2, stringTag(name)}});
+    }
+
+    std::string queue(std::string_view sid, std::string_view name) {
+        return wireString(wireValue(destination(sid, "queue", name).body, 1));
+    }
+
+    std::string consumer(std::string_view sid, std::string_view dst, std::string_view type = "queue") {
+        return wireString(wireValue(call("SUBSCRIBE", sid, {{1, stringTag(dst)}, {2, stringTag(type)}}).body, 1));
+    }
+
+    void sendText(std::string_view sid, std::string_view dst, std::string_view value, int mode = 2) {
+        call("SEND", sid, {{1, stringTag(dst)}, {2, wireText(value)}, {3, intTag(mode)}});
+    }
+
+    PeerFrame delivery(std::string_view id, std::string_view sid, std::string_view consumer) {
+        auto result = read();
+        verifyMessage(result, id);
+        wireRequire(!result.headers.contains("x-tinymq-result") && result.get("x-tinymq-session") == sid &&
+            result.get("x-tinymq-consumer") == consumer && !result.get("x-tinymq-ack").empty(),
+            "missing or mismatched delivery metadata");
+        return result;
+    }
+
+    PeerFrame receive(std::string_view sid, std::string_view consumer) {
+        const auto id = send("RECEIVE", sid, {{1, stringTag(consumer)}});
+        verifyReceipt(read(), id);
+        auto result = delivery(id, sid, consumer);
+        wireRequire(terminal(id).body == tmq({{1, intTag(1)}}), "RECEIVE count was not one");
+        return result;
+    }
+
+    void empty(std::string_view sid, std::string_view consumer) {
+        wireRequire(call("RECEIVE", sid, {{1, stringTag(consumer)}}).body == tmq({{1, intTag(0)}}),
+                    "RECEIVE did not return zero");
+    }
+
+    StreamSocket socket;
+
+private:
+    void fill(WireTime deadline) {
+        std::array<char, 8192> chunk{};
+        const auto count = readPeer(socket, chunk.data(), static_cast<int>(chunk.size()), deadline);
+        wireRequire(count > 0, count == 0 ? "unexpected peer EOF" : "peer read deadline exceeded");
+        buffer_.append(chunk.data(), static_cast<std::size_t>(count));
+    }
+
+    std::string extract(std::size_t count, WireTime deadline) {
+        while (buffer_.size() < count) {
+            fill(deadline);
+        }
+        std::string result = buffer_.substr(0, count);
+        buffer_.erase(0, count);
+        return result;
+    }
+
+    std::string through(char value, WireTime deadline) {
+        for (;;) {
+            const auto found = buffer_.find(value);
+            if (found != std::string::npos) {
+                auto result = buffer_.substr(0, found);
+                buffer_.erase(0, found + 1);
+                return result;
+            }
+            wireRequire(buffer_.size() < 65536, "missing delimiter in STOMP frame");
+            fill(deadline);
+        }
+    }
+
+    std::string readLine(WireTime deadline) {
+        auto line = through('\n', deadline);
+        if (line.ends_with('\r')) {
+            line.pop_back();
+        }
+        return line;
+    }
+
+    std::string buffer_;
+    std::set<std::string> messageIds_;
+    unsigned request_ = 0;
+};
+
+struct OperationsStorage {
+    std::string path = Poco::TemporaryFile::tempName();
+    ~OperationsStorage() {
+        std::error_code error;
+        std::filesystem::remove_all(path, error);
+    }
+};
+
+WireLimits operationLimits() {
+    auto limits = quietLimits();
+    limits.frame_bytes = 131072;
+    limits.header_bytes = 1024;
+    limits.header_count = 16;
+    limits.output_bytes = 262144;
+    return limits;
+}
+
+class OperationsFixture {
+public:
+    using DependenciesConfig = std::function<void(BrokerDependencies&)>;
+
+    explicit OperationsFixture(WireLimits limits = operationLimits(), DependenciesConfig config = {})
+        : storage(), exchange(std::make_shared<Exchange>(Poco::Path(storage.path))),
+          server(limits, dependencies(exchange, config)), port(server.startLoopback()) {}
+
+    static BrokerDependencies dependencies(const std::shared_ptr<Exchange>& exchange, const DependenciesConfig& config = {}) {
+        auto deps = BrokerServer::productionDependencies();
+        deps.exchange = exchange;
+        if (config) {
+            config(deps);
+        }
+        return deps;
+    }
+
+    OperationsStorage storage;
+    std::shared_ptr<Exchange> exchange;
+    BrokerServer server;
+    std::uint16_t port;
+};
+
+using Point = internal::WireOperationTestPoint;
+
+class OperationEvents {
+public:
+    void hold(std::string_view id) {
+        const std::lock_guard lock(mutex_);
+        blocked_.emplace(id);
+    }
+
+    void observe(internal::WireOperationTestEvent event) {
+        std::unique_lock lock(mutex_);
+        events_.emplace(event.point, event.receipt_id);
+        changed_.notify_all();
+        if (event.point == Point::before_core) {
+            changed_.wait(lock, [&] { return !blocked_.contains(event.receipt_id); });
+        }
+    }
+
+    bool wait(Point point, std::string_view id) {
+        std::unique_lock lock(mutex_);
+        const auto marker = std::pair{point, std::string(id)};
+        return changed_.wait_for(lock, kWait, [&] { return events_.contains(marker); });
+    }
+
+    void release(std::string_view id) {
+        const std::lock_guard lock(mutex_);
+        blocked_.erase(std::string(id));
+        changed_.notify_all();
+    }
+
+    void releaseAll() {
+        const std::lock_guard lock(mutex_);
+        blocked_.clear();
+        changed_.notify_all();
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    std::set<std::string, std::less<>> blocked_;
+    std::set<std::pair<Point, std::string>> events_;
+};
+
+struct ReleaseOperations {
+    OperationEvents& events;
+    ~ReleaseOperations() { events.releaseAll(); }
+};
+
+// REQ-73-2
+TEST(WireContractTest, OperationsCapability) {
+    try {
+        OperationsFixture fixture;
+        {
+            OperationsPeer supported(fixture.port);
+            supported.start();
+            supported.call("CONNECTION_START");
+            const auto sid = supported.session();
+            const auto q = supported.queue(sid, "capability");
+            const auto sub = supported.consumer(sid, q);
+            supported.sendText(sid, q, "capability round trip");
+            EXPECT_EQ(receivedText(supported.receive(sid, sub).body), "capability round trip");
+        }
+        {
+            OperationsPeer plain(fixture.port);
+            const auto response = plain.connect({}, {});
+            EXPECT_EQ(response.command, "CONNECTED");
+            EXPECT_FALSE(response.headers.contains("x-tinymq-capabilities"));
+            plain.write(OperationsPeer::serviceSubscription());
+            const auto failure = plain.read();
+            EXPECT_EQ(failure.diagnostic(), "ERROR unsupported-command");
+            plain.expectEof();
+        }
+        {
+            OperationsPeer plain(fixture.port);
+            EXPECT_EQ(plain.connect({}, {}).command, "CONNECTED");
+            plain.send("CONNECTION_START", {});
+            EXPECT_EQ(plain.read().diagnostic(), "ERROR unsupported-command");
+            plain.expectEof();
+        }
+        {
+            OperationsPeer framingOnly(fixture.port);
+            const auto response = framingOnly.connect("framing-v1", "framing-v1");
+            ASSERT_EQ(response.command, "CONNECTED");
+            EXPECT_EQ(response.get("x-tinymq-capabilities"), "framing-v1");
+            framingOnly.write(OperationsPeer::serviceSubscription());
+            EXPECT_EQ(framingOnly.read().diagnostic(), "ERROR unsupported-command");
+            framingOnly.expectEof();
+        }
+        auto invalidSubscription = [&](std::string_view input) {
+            OperationsPeer peer(fixture.port);
+            peer.negotiate();
+            peer.write(input);
+            EXPECT_EQ(peer.read().diagnostic(), "ERROR syntax");
+            peer.expectEof();
+        };
+        invalidSubscription(OperationsPeer::serviceSubscription("7"));
+        invalidSubscription(OperationsPeer::serviceSubscription(""));
+        invalidSubscription(OperationsPeer::serviceSubscription(serviceId, ""));
+        invalidSubscription(OperationsPeer::serviceSubscription(serviceId, "client"));
+        invalidSubscription(OperationsPeer::serviceSubscription(serviceId, "auto", ""));
+        invalidSubscription(OperationsPeer::serviceSubscription(serviceId, "auto", "bad id"));
+        invalidSubscription(frame("SUBSCRIBE", "id:operations-v1-results\nack:auto\nreceipt:r\n"
+            "destination:/_tinymq/operations-v1/results\ncontent-length:1\n", "x"));
+        {
+            OperationsPeer early(fixture.port);
+            early.negotiate();
+            early.send("CONNECTION_START", {});
+            EXPECT_EQ(early.read().diagnostic(), "ERROR syntax");
+            early.expectEof();
+        }
+        {
+            OperationsPeer early(fixture.port);
+            early.negotiate();
+            early.write(frame("SEND", "destination:/other\nreceipt:r\n"));
+            EXPECT_EQ(early.read().diagnostic(), "ERROR unsupported-command");
+            early.expectEof();
+        }
+        for (const auto [optional, required, expected] : std::array{
+                 std::array{"operations-v1", "", "CONNECTED"},
+                 std::array{"operations-v1", "operations-v1", "ERROR capability"},
+                 std::array{"framing-v1,unknown-v1", "unknown-v1", "ERROR capability"},
+                 std::array{"framing-v1", "operations-v1", "ERROR capability"}}) {
+            SCOPED_TRACE(optional);
+            OperationsPeer peer(fixture.port);
+            const auto result = peer.connect(required, optional);
+            EXPECT_EQ(result.diagnostic(), expected);
+            EXPECT_FALSE(result.headers.contains("x-tinymq-capabilities"));
+            if (result.command == "ERROR") {
+                peer.expectEof();
+            }
+        }
+        auto limited = operationLimits();
+        limited.header_bytes = 1023;
+        OperationsFixture insufficient(limited);
+        OperationsPeer rejected(insufficient.port);
+        EXPECT_EQ(rejected.connect().diagnostic(), "ERROR capability");
+        rejected.expectEof();
+    } catch (const RequiredOperationsUnsupported& error) {
+        ADD_FAILURE() << error.what();
+    }
+}
+
+// REQ-73-2
+TEST(WireContractTest, SessionAndReceiptIsolation) {
+    try {
+        OperationEvents events;
+        OperationsFixture fixture(operationLimits(), [&](BrokerDependencies& deps) {
+            deps.observe_operations = [&](auto event) { events.observe(event); };
+        });
+        ReleaseOperations release{events};
+        OperationsPeer peer(fixture.port);
+        peer.start();
+        peer.call("CONNECTION_START");
+        const auto client = peer.session();
+        const auto tx = peer.session("transacted");
+        ASSERT_NE(client, tx);
+        const auto in = peer.queue(client, "isolation-in");
+        const auto inTx = peer.queue(tx, "isolation-in");
+        const auto out = peer.queue(tx, "isolation-out");
+        const auto clientSub = peer.consumer(client, in);
+        const auto txSub = peer.consumer(tx, inTx);
+        const auto outClient = peer.queue(client, "isolation-out");
+        const auto output = peer.consumer(client, outClient);
+        peer.sendText(client, in, "client");
+        EXPECT_EQ(receivedText(peer.receive(client, clientSub).body), "client");
+        peer.call("ACK_SESSION", client);
+        peer.call("RECEIVE", tx, {{1, stringTag(clientSub)}}, "invalid-handle");
+        peer.sendText(client, in, "transaction input");
+        EXPECT_EQ(receivedText(peer.receive(tx, txSub).body), "transaction input");
+        peer.sendText(tx, out, "transaction output");
+        peer.empty(client, output);
+
+        OperationsPeer neighbor(fixture.port);
+        neighbor.start();
+        constexpr auto commitId = "commit-held"sv;
+        events.hold(commitId);
+        peer.write(OperationsPeer::requestFrame("COMMIT", tx, tmq(), commitId));
+        OperationsPeer::verifyReceipt(peer.read(), commitId);
+        ASSERT_TRUE(events.wait(Point::before_core, commitId));
+        neighbor.call("CONNECTION_START");
+        events.release(commitId);
+        const auto committed = peer.terminal(commitId);
+        EXPECT_EQ(committed.get("x-tinymq-session"), tx);
+        EXPECT_EQ(committed.body, tmq());
+        EXPECT_EQ(receivedText(peer.receive(client, output).body), "transaction output");
+        peer.call("ACK_SESSION", client);
+        peer.empty(tx, txSub);
+        peer.call("SESSION_CLOSE", tx);
+        peer.call("RECEIVE", tx, {{1, stringTag(txSub)}}, "invalid-handle");
+        peer.empty(client, output);
+    } catch (const RequiredOperationsUnsupported& error) {
+        ADD_FAILURE() << error.what();
+    }
+}
+
+std::string hexBytes(std::string_view text) {
+    std::string out;
+    while (!text.empty()) {
+        wireRequire(text.size() >= 2, "invalid hex fixture");
+        unsigned value = 0;
+        const auto parsed = std::from_chars(text.data(), text.data() + 2, value, 16);
+        wireRequire(parsed.ec == std::errc{} && parsed.ptr == text.data() + 2, "invalid hex fixture");
+        out.push_back(static_cast<char>(value));
+        text.remove_prefix(2);
+        if (!text.empty()) {
+            wireRequire(text.front() == ' ', "invalid hex fixture delimiter");
+            text.remove_prefix(1);
+        }
+    }
+    return out;
+}
+
+// REQ-73-2
+TEST(WireContractTest, OperationsEncoding) {
+    try {
+        OperationsFixture fixture;
+        OperationsPeer peer(fixture.port);
+        peer.start();
+        peer.call("CONNECTION_START");
+        const auto sid = peer.session();
+        const auto q = peer.queue(sid, "encoding");
+        const auto sub = peer.consumer(sid, q);
+        EXPECT_EQ(tmq(), hexBytes("54 4d 51 31 00 00"));
+        EXPECT_EQ(tmq({{1, stringTag("client")}}),
+                  hexBytes("54 4d 51 31 00 01 01 08 00 00 00 06 63 6c 69 65 6e 74"));
+        EXPECT_EQ(tmq({{1, stringTag("1")}, {2, envelope(0)}}),
+                  hexBytes("54 4d 51 31 00 02 01 08 00 00 00 01 31 02 0d 00 00 00 09 54 4d 51 31 00 00 00 00 00"));
+
+        struct BodyCase { unsigned char kind; std::string payload; std::string_view expected; };
+        const auto objectName = stringTag("C");
+        const auto objectBytes = sizedTag(9, "\xff"sv);
+        const auto emptyObject = sizedTag(9, {});
+        const std::array cases{
+            BodyCase{0, {}, "54 4d 51 31 00 00 00 00 00"},
+            BodyCase{1, stringTag("A"), "54 4d 51 31 00 00 00 00 01 08 00 00 00 01 41"},
+            BodyCase{1, stringTag("A\0B"sv), "54 4d 51 31 00 00 00 00 01 08 00 00 00 03 41 00 42"},
+            BodyCase{1, stringTag("\xef\xbb\xbfx"sv), "54 4d 51 31 00 00 00 00 01 08 00 00 00 04 ef bb bf 78"},
+            BodyCase{2, sizedTag(9, "\0\xff"sv), "54 4d 51 31 00 00 00 00 02 09 00 00 00 02 00 ff"},
+            BodyCase{3, std::string(1, '\x0c') + wireMap({{"p", intTag(7)}}),
+                "54 4d 51 31 00 00 00 00 03 0c 00 01 00 00 00 01 70 04 00 00 00 07"},
+            BodyCase{4, listTag({tagged(1, 1, 1), tagged(10, 'A', 2)}),
+                "54 4d 51 31 00 00 00 00 04 0b 00 02 01 01 0a 00 41"},
+            BodyCase{5, std::string(1, '\0'), "54 4d 51 31 00 00 00 00 05 00"},
+            BodyCase{5, emptyObject, "54 4d 51 31 00 00 00 00 05 09 00 00 00 00"},
+            BodyCase{5, objectName + objectBytes,
+                "54 4d 51 31 00 00 00 00 05 08 00 00 00 01 43 09 00 00 00 01 ff"},
+        };
+        for (const auto& row : cases) {
+            SCOPED_TRACE(row.expected);
+            const auto input = envelope(row.kind, row.payload);
+            EXPECT_EQ(std::string_view(input).substr(5), hexBytes(row.expected));
+            peer.call("SEND", sid, {{1, stringTag(q)}, {2, input}});
+            const auto delivery = peer.receive(sid, sub);
+            const auto output = wireValue(delivery.body, 2);
+            const MessageBody value(output);
+            EXPECT_EQ(value.kind, row.kind);
+            EXPECT_EQ(value.payload, row.payload);
+            EXPECT_EQ(value.headers.size(), 12u);
+            EXPECT_EQ(value.headers.at(5), intTag(2));
+            peer.call("ACK_SESSION", sid);
+        }
+        const auto properties = wireMap({
+            {"bool", tagged(1, 1, 1)}, {"byte", tagged(2, 255, 1)},
+            {"double", tagged(7, 0x3ff0000000000000ULL, 8)}, {"float", tagged(6, 0x3f800000, 4)},
+            {"int", intTag(7)}, {"long", longTag(42)}, {"null", tagged(0, 0, 0)},
+            {"short", tagged(3, 42, 2)}, {"str", stringTag("x")}
+        });
+        for (const auto& correlation : {sizedTag(9, "\0\xff"sv), sizedTag(9, {}), stringTag({})}) {
+            const auto input = envelope(1, stringTag("typed"), {{1, correlation}}, properties);
+            peer.call("SEND", sid, {{1, stringTag(q)}, {2, input}});
+            const auto env = wireValue(peer.receive(sid, sub).body, 2);
+            WireValueReader result(std::string_view(env).substr(5));
+            EXPECT_EQ(result.entries().at(1), correlation);
+            EXPECT_EQ(result.take(properties.size()), properties);
+            peer.call("ACK_SESSION", sid);
+        }
+
+        const auto invalidGroup = [&](std::string_view body) {
+            const auto id = peer.makeId();
+            peer.write(OperationsPeer::requestFrame("SEND", sid, body, id));
+            peer.finish(id, "invalid-argument");
+        };
+        invalidGroup(tmq({{1, stringTag(q)}, {1, stringTag(q)}, {2, envelope(0)}}));
+        invalidGroup(tmq({{1, stringTag(q)}, {2, envelope(1)}}));
+        invalidGroup(tmq({{1, stringTag(q)}, {2, envelope(2, intTag(0))}}));
+        invalidGroup(tmq({{1, stringTag(q)}, {2, envelope(0)}}) + std::string(1, '\0'));
+        invalidGroup(tmq({{1, "\x7f"}, {2, envelope(0)}}));
+        for (const auto handle : {"0", "007", "18446744073709551616"}) {
+            EXPECT_FALSE(peer.call("RECEIVE", handle, {{1, stringTag(sub)}}, "invalid-argument")
+                .headers.contains("x-tinymq-session"));
+            peer.call("RECEIVE", sid, {{1, stringTag(handle)}}, "invalid-argument");
+        }
+        constexpr auto unknownSession = "18446744073709551615"sv;
+        EXPECT_EQ(peer.call("RECEIVE", unknownSession, {{1, stringTag(sub)}}, "invalid-handle")
+            .get("x-tinymq-session"), unknownSession);
+        for (const auto& [type, length] : {std::pair{false, true}, std::pair{true, false}}) {
+            const auto id = peer.makeId();
+            peer.write(OperationsPeer::requestFrame("SEND", sid, length ? tmq() : "", id, {}, type, length));
+            peer.finish(id, "invalid-argument");
+        }
+        const auto emptyRecord = tmq();
+        const auto openRecord = tmq({{1, stringTag("client")}});
+        const auto receiveRecord = tmq({{1, stringTag(sub)}});
+        const auto invalidHeaders = [&](std::string_view operation, std::string_view suppliedSession,
+                                        std::string_view body, std::string_view expectedSession,
+                                        std::string_view extra = {}, bool withType = true) {
+            SCOPED_TRACE(std::string(operation) + " " + std::string(extra));
+            const auto id = peer.makeId();
+            peer.write(OperationsPeer::requestFrame(operation, suppliedSession, body, id, extra, withType));
+            const auto reply = peer.finish(id, "invalid-argument");
+            if (expectedSession.empty()) {
+                EXPECT_FALSE(reply.headers.contains("x-tinymq-session"));
+            } else {
+                EXPECT_EQ(reply.get("x-tinymq-session"), expectedSession);
+            }
+        };
+        invalidHeaders("", sid, receiveRecord, {});
+        invalidHeaders("NO_SUCH_COMMAND", sid, receiveRecord, {});
+        invalidHeaders("RECEIVE", sid, receiveRecord, sid, "content-type:text/plain\n", false);
+        invalidHeaders("RECEIVE", sid, receiveRecord, sid, "unexpected:field\n");
+        invalidHeaders("RECEIVE", {}, receiveRecord, {});
+        invalidHeaders("CONNECTION_STOP", sid, emptyRecord, {});
+        invalidHeaders("SESSION_OPEN", sid, openRecord, {});
+        peer.call("SEND", sid, {{1, stringTag(q)}, {2, wireText("ok")}, {3, intTag(1)},
+                              {4, intTag(0)}, {5, longTag(1)}, {6, longTag(0)}});
+        peer.call("SEND", sid, {{1, stringTag(q)}, {2, wireText("ok")}, {3, intTag(2)},
+                              {4, intTag(9)}, {5, longTag(0)}, {6, longTag(1)}});
+        for (const auto& [field, invalid] : {std::pair{3u, intTag(0)}, std::pair{3u, intTag(3)},
+                 std::pair{4u, intTag(-1)}, std::pair{4u, intTag(10)},
+                 std::pair{5u, longTag(-1)}, std::pair{6u, longTag(-1)}}) {
+            peer.call("SEND", sid, {{1, stringTag(q)}, {2, wireText("reject")},
+                                   {static_cast<unsigned char>(field), invalid}}, "invalid-argument");
+        }
+        peer.call("SESSION_CLOSE", sid);
+        peer.call("RECEIVE", sid, {{1, stringTag(sub)}}, "invalid-handle");
+
+        OperationsPeer malformed(fixture.port);
+        malformed.start();
+        auto wire = OperationsPeer::requestFrame("CONNECTION_START", {}, tmq(), "badlen");
+        wire.replace(wire.find("content-length:6"), std::string_view("content-length:6").size(), "content-length:3");
+        malformed.write(wire);
+        EXPECT_EQ(malformed.read().diagnostic(), "ERROR syntax");
+        malformed.expectEof();
+    } catch (const RequiredOperationsUnsupported& error) {
+        ADD_FAILURE() << error.what();
+    }
+}
+
+// REQ-73-2
+TEST(WireContractTest, NetworkAcknowledgeModes) {
+    try {
+        OperationsFixture fixture;
+        OperationsPeer peer(fixture.port);
+        peer.start();
+        peer.call("CONNECTION_START");
+        const auto other = peer.session("individual");
+        for (const auto mode : {"client", "individual", "auto", "dups-ok", "transacted"}) {
+            SCOPED_TRACE(mode);
+            const auto sid = peer.session(mode);
+            const auto q = peer.queue(sid, std::string("ack-first-") + mode);
+            const auto q2 = peer.queue(sid, std::string("ack-second-") + mode);
+            const auto sub = peer.consumer(sid, q);
+            const auto sub2 = peer.consumer(sid, q2);
+            const auto primary = peer.queue(other, std::string("ack-first-") + mode);
+            const auto secondary = peer.queue(other, std::string("ack-second-") + mode);
+            peer.sendText(other, primary, "first");
+            peer.sendText(other, secondary, "second");
+            const auto first = peer.receive(sid, sub).get("x-tinymq-ack");
+            const auto second = peer.receive(sid, sub2).get("x-tinymq-ack");
+            EXPECT_NE(first, second);
+            peer.call("ACK_DELIVERY", other, {{1, stringTag(first)}}, "invalid-handle");
+            if (mode != "transacted"sv) {
+                peer.call("COMMIT", sid, {}, "invalid-argument");
+                peer.call("ROLLBACK", sid, {}, "invalid-argument");
+            }
+            if (mode != "client"sv) {
+                peer.call("ACK_SESSION", sid, {}, "invalid-argument");
+            }
+            if (mode == "client"sv || mode == "transacted"sv) {
+                peer.call("ACK_DELIVERY", sid, {{1, stringTag(first)}}, "invalid-argument");
+            }
+            if (mode == "client"sv) {
+                peer.call("ACK_SESSION", sid);
+                peer.call("RECOVER", sid);
+            } else if (mode == "transacted"sv) {
+                peer.call("RECOVER", sid, {}, "invalid-argument");
+                peer.call("ROLLBACK", sid);
+                const auto redelivery = peer.receive(sid, sub);
+                EXPECT_EQ(receivedText(redelivery.body), "first");
+                EXPECT_EQ(receivedText(peer.receive(sid, sub2).body), "second");
+                const auto staged = peer.queue(sid, "ack-forbidden-staged");
+                const auto stagedReader = peer.consumer(other, peer.queue(other, "ack-forbidden-staged"));
+                peer.sendText(sid, staged, "staged");
+                peer.call("ACK_SESSION", sid, {}, "invalid-argument");
+                peer.call("ACK_DELIVERY", sid, {{1, stringTag(redelivery.get("x-tinymq-ack"))}}, "invalid-argument");
+                peer.call("RECOVER", sid, {}, "invalid-argument");
+                peer.empty(other, stagedReader);
+                peer.call("COMMIT", sid);
+                const auto committed = peer.receive(other, stagedReader);
+                EXPECT_EQ(receivedText(committed.body), "staged");
+                peer.call("ACK_DELIVERY", other, {{1, stringTag(committed.get("x-tinymq-ack"))}});
+            } else if (mode == "dups-ok"sv) {
+                peer.call("ACK_DELIVERY", sid, {{1, listTag({stringTag(first), stringTag(first)})}}, "invalid-argument");
+                peer.call("ACK_DELIVERY", sid, {{1, listTag({})}}, "invalid-argument");
+                peer.call("ACK_DELIVERY", sid, {{1, listTag({stringTag(first), stringTag("18446744073709551615")})}},
+                    "invalid-handle");
+                std::vector<std::string> tokens{stringTag(first), stringTag(second)};
+                for (int index = 0; index < 31; ++index) {
+                    peer.sendText(other, primary, "batch", 1);
+                    tokens.push_back(stringTag(peer.receive(sid, sub).get("x-tinymq-ack")));
+                }
+                peer.call("ACK_DELIVERY", sid, {{1, listTag(tokens)}}, "invalid-argument");
+                peer.call("ACK_DELIVERY", sid, {{1, listTag(std::span(tokens).first(32))}});
+                peer.call("ACK_DELIVERY", sid, {{1, listTag({tokens.back()})}});
+                peer.call("RECOVER", sid);
+            } else {
+                for (const auto invalid : {"0", "007", "18446744073709551616"}) {
+                    peer.call("ACK_DELIVERY", sid, {{1, stringTag(invalid)}}, "invalid-argument");
+                }
+                peer.call("ACK_DELIVERY", sid, {{1, stringTag(second)}});
+                peer.call("RECOVER", sid);
+                peer.call("ACK_DELIVERY", sid, {{1, stringTag(first)}}, "invalid-handle");
+                const auto replay = peer.receive(sid, sub);
+                EXPECT_EQ(receivedText(replay.body), "first");
+                EXPECT_NE(replay.get("x-tinymq-ack"), first);
+                peer.call("ACK_DELIVERY", sid, {{1, stringTag(replay.get("x-tinymq-ack"))}});
+            }
+            peer.empty(sid, sub);
+            peer.empty(sid, sub2);
+            peer.call("SESSION_CLOSE", sid);
+        }
+
+        const auto recoveryDst = peer.queue(other, "dropped-auto-ack");
+        peer.sendText(other, recoveryDst, "retained");
+        {
+            OperationsPeer dropped(fixture.port);
+            dropped.start();
+            dropped.call("CONNECTION_START");
+            const auto sid = dropped.session("auto");
+            const auto dst = dropped.queue(sid, "dropped-auto-ack");
+            const auto sub = dropped.consumer(sid, dst);
+            EXPECT_EQ(receivedText(dropped.receive(sid, sub).body), "retained");
+            dropped.socket.close();
+        }
+        const auto recoverySub = peer.consumer(other, recoveryDst);
+        std::optional<PeerFrame> returned;
+        const auto deadline = std::chrono::steady_clock::now() + kWait;
+        do {
+            const auto rid = peer.send("RECEIVE", other, {{1, stringTag(recoverySub)}});
+            OperationsPeer::verifyReceipt(peer.read(), rid);
+            auto next = peer.read();
+            peer.verifyMessage(next, rid);
+            if (!next.headers.contains("x-tinymq-result")) {
+                returned = std::move(next);
+                EXPECT_EQ(peer.terminal(rid).body, tmq({{1, intTag(1)}}));
+                break;
+            }
+            EXPECT_EQ(next.body, tmq({{1, intTag(0)}}));
+            std::this_thread::yield();
+        } while (std::chrono::steady_clock::now() < deadline);
+        ASSERT_TRUE(returned.has_value());
+        EXPECT_EQ(receivedText(returned->body), "retained");
+        peer.call("ACK_DELIVERY", other, {{1, stringTag(returned->get("x-tinymq-ack"))}});
+    } catch (const RequiredOperationsUnsupported& error) {
+        ADD_FAILURE() << error.what();
+    }
+}
+
+// REQ-73-2
+TEST(WireContractTest, NetworkOperationMatrix) {
+    try {
+        OperationsFixture fixture;
+        OperationsPeer owner(fixture.port);
+        owner.start();
+        owner.call("CLIENT_ID_SET", {}, {{1, stringTag("")}}, "invalid-argument");
+        owner.call("CLIENT_ID_SET", {}, {{1, stringTag("matrix")}});
+        const auto sid = owner.session();
+        const auto other = owner.session("individual");
+        owner.call("CLIENT_ID_SET", {}, {{1, stringTag("again")}}, "failed");
+
+        OperationsPeer late(fixture.port);
+        late.start();
+        const auto lateSid = late.session();
+        late.call("CLIENT_ID_SET", {}, {{1, stringTag("late")}}, "failed");
+        late.call("CONNECTION_START");
+
+        const auto q = owner.queue(sid, "matrix-queue");
+        const auto topic = wireString(wireValue(owner.destination(sid, "topic", "matrix-topic").body, 1));
+        owner.call("SUBSCRIBE", sid, {{1, stringTag(q)}, {2, stringTag("durable")}}, "invalid-argument");
+        owner.call("SUBSCRIBE", sid, {{1, stringTag(topic)}, {2, stringTag("queue")}}, "invalid-argument");
+        owner.call("SUBSCRIBE", sid, {{1, stringTag(q)}, {2, stringTag("queue")}, {3, stringTag("a =")}}, "invalid-argument");
+        owner.call("SUBSCRIBE", sid, {{1, stringTag(topic)}, {2, stringTag("durable")}, {4, stringTag("bad name")}},
+            "invalid-argument");
+        const auto selector = owner.call("SUBSCRIBE", sid, {{1, stringTag(q)}, {2, stringTag("queue")},
+            {3, stringTag("JMSPriority >= 7")}});
+        const auto selected = wireString(wireValue(selector.body, 1));
+        owner.call("SEND", sid, {{1, stringTag(q)}, {2, wireText("selected")}, {3, intTag(1)}, {4, intTag(7)}});
+        owner.call("CONNECTION_STOP");
+        owner.empty(sid, selected);
+        owner.call("CONNECTION_START");
+        EXPECT_EQ(receivedText(owner.receive(sid, selected).body), "selected");
+        owner.call("ACK_SESSION", sid);
+        owner.call("SUBSCRIPTION_CLOSE", sid, {{1, stringTag(selected)}});
+
+        const auto enabled = tagged(1, 1, 1);
+        const auto disabled = tagged(1, 0, 1);
+        owner.call("SUBSCRIBE", sid, {{1, stringTag(q)}, {2, stringTag("queue")}, {5, disabled}}, "invalid-argument");
+        for (const auto kind : {"shared", "shared-durable"}) {
+            SCOPED_TRACE(kind);
+            owner.call("SUBSCRIBE", sid,
+                {{1, stringTag(topic)}, {2, stringTag(kind)}, {4, stringTag("matrix-shared")}, {5, disabled}},
+                "invalid-argument");
+        }
+        const auto subscribeTopic = [&](const std::string& noLocal) {
+            return wireString(wireValue(owner.call("SUBSCRIBE", sid,
+                {{1, stringTag(topic)}, {2, stringTag("topic")}, {5, noLocal}}).body, 1));
+        };
+        const auto sameConnection = subscribeTopic(disabled);
+        const auto foreignOnly = subscribeTopic(enabled);
+        const auto shared = wireString(wireValue(owner.call("SUBSCRIBE", sid,
+            {{1, stringTag(topic)}, {2, stringTag("shared")}, {4, stringTag("matrix-shared")}}).body, 1));
+        owner.sendText(sid, topic, "same connection");
+        EXPECT_EQ(receivedText(owner.receive(sid, sameConnection).body), "same connection");
+        EXPECT_EQ(receivedText(owner.receive(sid, shared).body), "same connection");
+        owner.empty(sid, foreignOnly);
+        const auto lateTopic = wireString(wireValue(late.destination(lateSid, "topic", "matrix-topic").body, 1));
+        late.sendText(lateSid, lateTopic, "foreign connection");
+        EXPECT_EQ(receivedText(owner.receive(sid, foreignOnly).body), "foreign connection");
+        owner.call("ACK_SESSION", sid);
+        for (const auto& handle : {sameConnection, foreignOnly, shared}) {
+            owner.call("SUBSCRIPTION_CLOSE", sid, {{1, stringTag(handle)}});
+        }
+
+        for (const auto type : {"durable", "shared-durable"}) {
+            SCOPED_TRACE(type);
+            const auto name = stringTag(type);
+            const auto reply = owner.call("SUBSCRIBE", sid,
+                {{1, stringTag(topic)}, {2, stringTag(type)}, {4, name}});
+            const auto handle = wireString(wireValue(reply.body, 1));
+            owner.call("UNSUBSCRIBE", sid, {{1, name}}, "failed");
+            owner.sendText(sid, topic, type);
+            EXPECT_EQ(receivedText(owner.receive(sid, handle).body), type);
+            owner.call("ACK_SESSION", sid);
+            owner.call("SUBSCRIPTION_CLOSE", sid, {{1, stringTag(handle)}});
+            owner.call("UNSUBSCRIBE", sid, {{1, name}, {2, stringTag(topic)}}, "invalid-argument");
+            owner.call("UNSUBSCRIBE", sid, {{1, name}});
+            owner.call("UNSUBSCRIBE", sid, {{1, name}}, "failed");
+        }
+
+        const auto temporary = owner.destination(sid, "tmp-queue");
+        const auto temp = wireString(wireValue(temporary.body, 1));
+        const auto uri = wireString(wireValue(temporary.body, 2));
+        const auto resolved = owner.call("DESTINATION_RESOLVE", other, {{1, stringTag(uri)}});
+        const auto ownerReference = wireString(wireValue(resolved.body, 1));
+        const auto foreign = late.call("DESTINATION_RESOLVE", lateSid, {{1, stringTag(uri)}});
+        const auto foreignReference = wireString(wireValue(foreign.body, 1));
+        late.call("SUBSCRIBE", lateSid, {{1, stringTag(foreignReference)}, {2, stringTag("queue")}}, "invalid-handle");
+        const auto ownerSub = owner.consumer(other, ownerReference);
+        late.sendText(lateSid, foreignReference, "reply");
+        EXPECT_EQ(receivedText(owner.receive(other, ownerSub).body), "reply");
+        owner.call("SUBSCRIPTION_CLOSE", other, {{1, stringTag(ownerSub)}});
+        const auto qSub = owner.consumer(sid, q);
+        const auto lateQueue = late.queue(lateSid, "matrix-queue");
+        late.call("SEND", lateSid, {{1, stringTag(lateQueue)},
+            {2, envelope(1, stringTag("existing"), {{2, stringTag(uri)}})}});
+        owner.call("DESTINATION_DELETE", sid, {{1, stringTag(temp)}});
+        owner.call("DESTINATION_RESOLVE", other, {{1, stringTag(uri)}}, "invalid-handle");
+        owner.call("DESTINATION_RESOLVE", other, {{1, stringTag("queue:matrix-queue")}}, "invalid-argument");
+        owner.call("SEND", sid, {{1, stringTag(q)}, {2, envelope(1, stringTag("deleted"), {{2, stringTag(uri)}})}});
+        for (const auto body : {"existing", "deleted"}) {
+            const auto received = owner.receive(sid, qSub);
+            const auto env = wireValue(received.body, 2);
+            EXPECT_EQ(wireString(MessageBody(env).headers.at(2)), uri);
+            EXPECT_EQ(receivedText(received.body), body);
+        }
+        owner.call("ACK_SESSION", sid);
+
+        const auto temporaryTopic = owner.destination(sid, "tmp-topic");
+        const auto ownTopicHandle = wireString(wireValue(temporaryTopic.body, 1));
+        const auto temporaryTopicUri = wireString(wireValue(temporaryTopic.body, 2));
+        const auto resolvedTopic = [&](OperationsPeer& peer, std::string_view session) {
+            return wireString(wireValue(peer.call("DESTINATION_RESOLVE", session,
+                {{1, stringTag(temporaryTopicUri)}}).body, 1));
+        };
+        const auto ownTopic = resolvedTopic(owner, other);
+        const auto foreignTopic = resolvedTopic(late, lateSid);
+        late.call("SUBSCRIBE", lateSid, {{1, stringTag(foreignTopic)}, {2, stringTag("topic")}}, "invalid-handle");
+        const auto temporarySub = owner.consumer(other, ownTopic, "topic");
+        late.sendText(lateSid, foreignTopic, "temporary topic");
+        const auto publication = owner.receive(other, temporarySub);
+        EXPECT_EQ(receivedText(publication.body), "temporary topic");
+        owner.call("ACK_DELIVERY", other, {{1, stringTag(publication.get("x-tinymq-ack"))}});
+        owner.call("SUBSCRIPTION_CLOSE", other, {{1, stringTag(temporarySub)}});
+        owner.call("DESTINATION_DELETE", sid, {{1, stringTag(ownTopicHandle)}});
+        late.call("DESTINATION_RESOLVE", lateSid, {{1, stringTag(temporaryTopicUri)}}, "invalid-handle");
+
+        for (const auto& [name, address] : {std::pair{"A\0B"sv, "queue:A%00B"sv},
+                                           std::pair{"A%00B"sv, "queue:A%2500B"sv}}) {
+            const auto resolvedName = owner.destination(sid, "queue", name);
+            const auto destination = wireString(wireValue(resolvedName.body, 1));
+            EXPECT_EQ(wireString(wireValue(resolvedName.body, 2)), address);
+            const auto sub = owner.consumer(sid, destination);
+            owner.sendText(sid, destination, name);
+            const auto delivered = owner.receive(sid, sub);
+            const auto env = wireValue(delivered.body, 2);
+            EXPECT_EQ(delivered.get("x-tinymq-destination"), address);
+            EXPECT_EQ(wireString(MessageBody(env).headers.at(4)), address);
+            EXPECT_EQ(receivedText(delivered.body), name);
+            owner.call("ACK_SESSION", sid);
+            owner.call("SUBSCRIPTION_CLOSE", sid, {{1, stringTag(sub)}});
+            owner.call("DESTINATION_CLOSE", sid, {{1, stringTag(destination)}});
+        }
+        owner.call("SEND", sid, {{1, stringTag(q)},
+            {2, envelope(1, stringTag("bad address"), {{2, stringTag("tmp-queue:x%3a")}})}}, "invalid-argument");
+        const auto tx = owner.session("transacted");
+        const auto txDestination = owner.queue(tx, "matrix-queue");
+        owner.sendText(tx, txDestination, "rolled back");
+        owner.call("ROLLBACK", tx);
+        owner.empty(sid, qSub);
+        owner.call("SESSION_CLOSE", tx);
+        owner.call("SESSION_CLOSE", sid);
+        owner.call("RECEIVE", sid, {{1, stringTag(qSub)}}, "invalid-handle");
+    } catch (const RequiredOperationsUnsupported& error) {
+        ADD_FAILURE() << error.what();
+    }
+}
+
+// REQ-73-2
+TEST(WireContractTest, CommandAdmissionAndBudget) {
+    try {
+        OperationEvents events;
+        ManualClock clock;
+        ScriptedWriter writer;
+        std::atomic_size_t actualPair{0};
+        std::atomic_size_t limitedPair{0};
+        writer.allow(std::numeric_limits<std::size_t>::max());
+        auto limits = operationLimits();
+        limits.heartbeat_send = 10ms;
+        OperationsFixture fixture(limits, [&](BrokerDependencies& deps) {
+            deps.clock = [&] { return clock.now(); };
+            deps.writer = [&](StreamSocket& socket, std::span<const std::byte> data) { return writer.write(socket, data); };
+            deps.observe_operations = [&](auto event) { events.observe(event); };
+            deps.clamp_busy_budget = [&](std::uint64_t, std::string_view rid, std::size_t room, std::size_t pairBytes) {
+                if (rid == "refused") {
+                    actualPair.store(pairBytes);
+                }
+                if (rid == "clamped" && pairBytes > 0) {
+                    limitedPair.store(pairBytes);
+                    return std::min(room, pairBytes - 1);
+                }
+                return room;
+            };
+        });
+        ReleaseOperations release{events};
+        OperationsPeer peer(fixture.port);
+        peer.start("0,10");
+        peer.call("CONNECTION_START");
+        const auto sid = peer.session("individual");
+        const auto q = peer.queue(sid, "busy");
+        const auto sub = peer.consumer(sid, q);
+        peer.sendText(sid, q, "next");
+        events.hold("held");
+        peer.write(OperationsPeer::requestFrame("RECEIVE", sid, tmq({{1, stringTag(sub)}}), "held"));
+        OperationsPeer::verifyReceipt(peer.read(), "held");
+        ASSERT_TRUE(events.wait(Point::before_core, "held"));
+
+        peer.call("RECEIVE", "18446744073709551615", {{1, stringTag(sub)}}, "invalid-handle");
+        peer.call("ACK_DELIVERY", sid, {{1, stringTag("18446744073709551615")}}, "invalid-handle");
+        writer.allow(receipt("refused").size() + 1);
+        peer.write(OperationsPeer::requestFrame("CONNECTION_STOP", {}, tmq(), "refused"));
+        const auto refusedReceipt = peer.read();
+        OperationsPeer::verifyReceipt(refusedReceipt, "refused");
+        const auto prefix = peer.take(1);
+        ASSERT_EQ(prefix, "M");
+        clock.advance(10ms, fixture.server);
+        events.release("held");
+        ASSERT_TRUE(events.wait(Point::completion_retired, "held"));
+        writer.allow(std::numeric_limits<std::size_t>::max());
+        fixture.server.notifyClockChanged();
+        peer.prepend(prefix);
+        const auto busy = peer.terminal("refused", "busy");
+        EXPECT_EQ(busy.body, tmq());
+        EXPECT_EQ(actualPair.load(), refusedReceipt.raw.size() + busy.raw.size());
+        const auto delivery = peer.delivery("held", sid, sub);
+        EXPECT_EQ(receivedText(delivery.body), "next");
+        EXPECT_EQ(peer.terminal("held").body, tmq({{1, intTag(1)}}));
+        ASSERT_TRUE(clock.observeClockAtCurrentTime(fixture.server));
+        clock.advance(10ms, fixture.server);
+        EXPECT_EQ(peer.take(1), "\n");
+        peer.call("ACK_DELIVERY", sid, {{1, stringTag(delivery.get("x-tinymq-ack"))}});
+
+        writer.allow(receipt("queued").size());
+        peer.write(OperationsPeer::requestFrame("SEND", sid,
+            tmq({{1, stringTag(q)}, {2, wireText("committed")}}), "queued"));
+        OperationsPeer::verifyReceipt(peer.read(), "queued");
+        ASSERT_TRUE(events.wait(Point::completion_retired, "queued"));
+        peer.write(OperationsPeer::requestFrame("CONNECTION_STOP", {}, tmq(), "clamped"));
+        peer.expectEof();
+        EXPECT_GT(limitedPair.load(), 0u);
+
+        writer.allow(std::numeric_limits<std::size_t>::max());
+        fixture.server.notifyClockChanged();
+        OperationsPeer observer(fixture.port);
+        observer.start();
+        observer.call("CONNECTION_START");
+        const auto observation = observer.session();
+        const auto persistent = observer.queue(observation, "busy");
+        EXPECT_EQ(receivedText(observer.receive(observation, observer.consumer(observation, persistent)).body), "committed");
+
+        std::vector<std::unique_ptr<OperationsPeer>> active;
+        for (unsigned i = 0; i < 4; ++i) {
+            auto client = std::make_unique<OperationsPeer>(fixture.port);
+            client->start();
+            const auto id = "worker-" + std::to_string(i);
+            events.hold(id);
+            client->write(OperationsPeer::requestFrame("CONNECTION_START", {}, tmq(), id));
+            OperationsPeer::verifyReceipt(client->read(), id);
+            ASSERT_TRUE(events.wait(Point::before_core, id));
+            active.push_back(std::move(client));
+        }
+        OperationsPeer fifth(fixture.port);
+        fifth.start();
+        fifth.call("CONNECTION_START", {}, {}, "busy");
+        events.release("worker-0");
+        ASSERT_TRUE(events.wait(Point::completion_retired, "worker-0"));
+        active[0]->terminal("worker-0");
+        fifth.call("CONNECTION_START");
+        events.releaseAll();
+        for (unsigned i = 1; i < active.size(); ++i) {
+            active[i]->terminal("worker-" + std::to_string(i));
+        }
+    } catch (const RequiredOperationsUnsupported& error) {
+        ADD_FAILURE() << error.what();
+    }
+}
+
+std::string browse(OperationsPeer& peer, std::string_view sid, std::string_view q) {
+    return wireString(wireValue(peer.call("BROWSE_OPEN", sid, {{1, stringTag(q)}}).body, 1));
+}
+
+PeerFrame browseNext(OperationsPeer& peer, std::string_view sid, std::string_view browser) {
+    return peer.call("BROWSE_NEXT", sid, {{1, stringTag(browser)}});
+}
+
+void closeBrowse(OperationsPeer& peer, std::string_view sid, std::string_view browser) {
+    peer.call("BROWSE_CLOSE", sid, {{1, stringTag(browser)}});
+}
+
+void seedLocal(Exchange& exchange, std::string_view queue, std::string value,
+               Message::Reliability mode = Message::PERSISTENT) {
+    Connection connection(exchange);
+    auto& session = connection.createSession();
+    auto producer = session.createProducer(session.createDestination(destination::Queue, std::string(queue)));
+    producer->setDisableMessageID(true);
+    producer->send(session.createTextMessage(std::move(value), mode));
+}
+
+enum class FinishMode { stopped, earlyDisconnect, lateDisconnect, flushTimeout };
+
+class CommitBarrier {
+public:
+    CommitBarrier() : callback_([this] {
+        std::unique_lock lock(mutex_);
+        ready_ = true;
+        changed_.notify_all();
+        changed_.wait(lock, [&] { return released_; });
+    }) { internal::observeCommitPreparation(&callback_); }
+
+    ~CommitBarrier() {
+        release();
+        internal::observeCommitPreparation(nullptr);
+    }
+
+    bool await() {
+        std::unique_lock lock(mutex_);
+        return changed_.wait_for(lock, kWait, [&] { return ready_; });
+    }
+
+    void release() {
+        const std::lock_guard lock(mutex_);
+        released_ = true;
+        changed_.notify_all();
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    bool ready_ = false;
+    bool released_ = false;
+    std::function<void()> callback_;
+};
+
+struct ReleaseCommit { CommitBarrier& barrier; ~ReleaseCommit() { barrier.release(); } };
+
+std::vector<std::string> storedMessages(const std::string& path, std::string_view queue) {
+    Exchange exchange{Poco::Path(path)};
+    Connection connection(exchange);
+    connection.start();
+    auto& reader = connection.createSession();
+    auto consumer = reader.createConsumer(reader.createDestination(destination::Queue, std::string(queue)));
+    std::vector<std::string> messages;
+    while (const auto message = Message::As<TextMessage>(consumer->receiveNoWait())) {
+        messages.push_back(message->text());
+    }
+    return messages;
+}
+
+void checkCommitCompletion(FinishMode mode) {
+    OperationsStorage storage;
+    {
+        ManualClock clock;
+        ScriptedWriter writer;
+        OperationEvents events;
+        writer.allow(std::numeric_limits<std::size_t>::max());
+        CommitBarrier barrier;
+        BrokerServer server(operationLimits(), OperationsFixture::dependencies(
+            std::make_shared<Exchange>(Poco::Path(storage.path)), [&](BrokerDependencies& deps) {
+                deps.clock = [&] { return clock.now(); };
+                deps.writer = [&](StreamSocket& socket, std::span<const std::byte> data) { return writer.write(socket, data); };
+                deps.observe_operations = [&](auto event) { events.observe(event); };
+            }));
+        const auto port = server.startLoopback();
+        ReleaseCommit release{barrier};
+        OperationsPeer peer(port);
+        peer.start();
+        const auto tx = peer.session("transacted");
+        const auto q = peer.queue(tx, "commit-close");
+        peer.sendText(tx, q, "committed");
+        writer.allow(receipt("closing-commit").size());
+        peer.write(OperationsPeer::requestFrame("COMMIT", tx, tmq(), "closing-commit"));
+        OperationsPeer::verifyReceipt(peer.read(), "closing-commit");
+        ASSERT_TRUE(barrier.await());
+        if (mode == FinishMode::stopped) {
+            auto done = std::async(std::launch::async, [&] { server.stop(); });
+            ReleaseCommit stopRelease{barrier};
+            peer.expectEof();
+            EXPECT_FALSE(connectPeer(port).has_value());
+            EXPECT_EQ(done.wait_for(0ms), std::future_status::timeout);
+            barrier.release();
+            ASSERT_EQ(done.wait_for(kWait), std::future_status::ready);
+            done.get();
+        } else {
+            if (mode == FinishMode::lateDisconnect) {
+                barrier.release();
+                ASSERT_TRUE(events.wait(Point::completion_retired, "closing-commit"));
+            }
+            peer.write(kDisconnect);
+            ASSERT_TRUE(events.wait(Point::disconnect_cutoff, "s"));
+            if (mode != FinishMode::lateDisconnect) {
+                barrier.release();
+                ASSERT_TRUE(events.wait(Point::completion_retired, "closing-commit"));
+            }
+            if (mode == FinishMode::flushTimeout) {
+                clock.advance(operationLimits().flush, server);
+            } else {
+                writer.allow(std::numeric_limits<std::size_t>::max());
+                server.notifyClockChanged();
+                if (mode == FinishMode::lateDisconnect) {
+                    EXPECT_EQ(peer.terminal("closing-commit").body, tmq());
+                }
+                OperationsPeer::verifyReceipt(peer.read(), "s");
+            }
+            peer.expectEof();
+        }
+    }
+    EXPECT_EQ(storedMessages(storage.path, "commit-close"), (std::vector<std::string>{"committed"}));
+}
+
+// REQ-73-2
+TEST(WireContractTest, BoundedBrowseAndStop) {
+    try {
+        OperationsFixture fixture;
+        OperationsPeer peer(fixture.port);
+        peer.start();
+        peer.call("CONNECTION_START");
+        const auto sid = peer.session();
+        const auto q = peer.queue(sid, "browse");
+        const auto sub = peer.consumer(sid, q);
+        peer.sendText(sid, q, "first");
+        peer.sendText(sid, q, "second");
+        const auto browser = browse(peer, sid, q);
+        EXPECT_EQ(receivedText(browseNext(peer, sid, browser).body), "first");
+        EXPECT_EQ(receivedText(browseNext(peer, sid, browser).body), "second");
+        for (int replay = 0; replay < 2; ++replay) {
+            EXPECT_EQ(browseNext(peer, sid, browser).body, tmq({{1, intTag(0)}}));
+        }
+        closeBrowse(peer, sid, browser);
+        peer.call("BROWSE_NEXT", sid, {{1, stringTag(browser)}}, "invalid-handle");
+        auto inspect = [&](int count, bool redelivered) {
+            const auto b = browse(peer, sid, q);
+            const auto record = wireValue(browseNext(peer, sid, b).body, 2);
+            const MessageBody body(record);
+            EXPECT_EQ(body.headers.at(11), tagged(1, redelivered, 1));
+            EXPECT_EQ(body.headers.at(12), intTag(count));
+            closeBrowse(peer, sid, b);
+        };
+        inspect(1, false);
+        EXPECT_EQ(receivedText(peer.receive(sid, sub).body), "first");
+        peer.call("RECOVER", sid);
+        inspect(2, true);
+        const auto delivered = wireValue(peer.receive(sid, sub).body, 2);
+        EXPECT_EQ(MessageBody(delivered).headers.at(12), intTag(2));
+        peer.call("ACK_SESSION", sid);
+
+        const auto full = peer.queue(sid, "browse-full");
+        for (int i = 0; i < 16; ++i) {
+            peer.sendText(sid, full, "record", 1);
+        }
+        closeBrowse(peer, sid, browse(peer, sid, full));
+        peer.sendText(sid, full, "one record too many", 1);
+        peer.call("BROWSE_OPEN", sid, {{1, stringTag(full)}}, "limit");
+
+        for (const auto mode : {FinishMode::stopped, FinishMode::earlyDisconnect,
+                               FinishMode::lateDisconnect, FinishMode::flushTimeout}) {
+            SCOPED_TRACE(static_cast<int>(mode));
+            ASSERT_NO_FATAL_FAILURE(checkCommitCompletion(mode));
+        }
+    } catch (const RequiredOperationsUnsupported& error) {
+        ADD_FAILURE() << error.what();
+    }
+}
+
+// REQ-73-2
+TEST(WireContractTest, OperationsResourceLimits) {
+    try {
+        OperationsFixture fixture;
+        OperationsPeer peer(fixture.port);
+        peer.start();
+        auto next = std::numeric_limits<std::uint64_t>::max() - 1;
+        EXPECT_EQ(internal::nextOperationsId(next), std::numeric_limits<std::uint64_t>::max() - 1);
+        EXPECT_EQ(internal::nextOperationsId(next), std::numeric_limits<std::uint64_t>::max());
+        EXPECT_FALSE(internal::nextOperationsId(next).has_value());
+        EXPECT_FALSE(internal::nextOperationsId(next).has_value());
+
+        peer.call("CONNECTION_START");
+        const auto sid = peer.session("individual");
+        const auto q = peer.queue(sid, "size-boundary");
+        const auto sub = peer.consumer(sid, q);
+        const auto checkSized = [&](std::string_view body, std::string_view result) {
+            const auto id = peer.makeId();
+            peer.write(OperationsPeer::requestFrame("SEND", sid, body, id));
+            peer.finish(id, result);
+        };
+        const auto emptySend = tmq({{1, stringTag(q)}, {2, wireText("")}});
+        const auto fullBody = tmq({{1, stringTag(q)}, {2, wireText(std::string(65536 - emptySend.size(), 's'))}});
+        ASSERT_EQ(fullBody.size(), 65536u);
+        checkSized(fullBody, "ok");
+        {
+            OperationsPeer tooLarge(fixture.port);
+            tooLarge.start();
+            const auto shortSession = tooLarge.session();
+            const auto shortQueue = tooLarge.queue(shortSession, "input-boundary");
+            const auto overhead = tmq({{1, stringTag(shortQueue)}, {2, wireText("")}}).size();
+            const auto body = tmq({{1, stringTag(shortQueue)}, {2, wireText(std::string(65537 - overhead, 'x'))}});
+            ASSERT_EQ(body.size(), 65537u);
+            tooLarge.write(OperationsPeer::requestFrame("SEND", shortSession, body, "over"));
+            EXPECT_EQ(tooLarge.read().diagnostic(), "ERROR limit");
+            tooLarge.expectEof();
+        }
+        {
+            OperationsPeer tooManyHeaders(fixture.port);
+            tooManyHeaders.start();
+            tooManyHeaders.write(OperationsPeer::requestFrame("CONNECTION_START", {}, tmq(), "metadata",
+                "a:" + std::string(1016, 'x') + "\nb:" + std::string(1016, 'x') + "\n"));
+            EXPECT_EQ(tooManyHeaders.read().diagnostic(), "ERROR limit");
+            tooManyHeaders.expectEof();
+        }
+        peer.call("RECEIVE", sid, {{1, stringTag(sub)}}, "limit");
+
+        const auto outputs = peer.queue(sid, "socket-size-boundary");
+        const auto outputSub = peer.consumer(sid, outputs);
+        seedLocal(*fixture.exchange, "socket-size-boundary", "x");
+        const auto probe = peer.receive(sid, outputSub);
+        const auto overhead = probe.body.size() - 1;
+        ASSERT_LT(overhead, 65536u);
+        peer.call("ACK_DELIVERY", sid, {{1, stringTag(probe.get("x-tinymq-ack"))}});
+        seedLocal(*fixture.exchange, "socket-size-boundary", std::string(65536 - overhead, 'a'));
+        const auto exact = peer.receive(sid, outputSub);
+        EXPECT_EQ(exact.body.size(), 65536u);
+        peer.call("ACK_DELIVERY", sid, {{1, stringTag(exact.get("x-tinymq-ack"))}});
+        seedLocal(*fixture.exchange, "socket-size-boundary", std::string(65537 - overhead, 'b'));
+        seedLocal(*fixture.exchange, "socket-size-boundary", "behind first entry");
+        peer.call("RECEIVE", sid, {{1, stringTag(outputSub)}}, "limit");
+        peer.call("RECEIVE", sid, {{1, stringTag(outputSub)}}, "limit");
+
+        {
+            Connection local(*fixture.exchange);
+            local.start();
+            auto& reader = local.createSession();
+            const auto delivered = reader.createConsumer(reader.createDestination(
+                destination::Queue, "socket-size-boundary"))->receiveNoWait();
+            const auto oversized = Message::As<TextMessage>(delivered);
+            ASSERT_NE(oversized, nullptr);
+            EXPECT_EQ(oversized->text().size(), 65537 - overhead);
+            EXPECT_EQ(oversized->jmsHeaders.jmsDeliveryCount(), 1);
+        }
+        const auto nextMessage = peer.receive(sid, outputSub);
+        EXPECT_EQ(receivedText(nextMessage.body), "behind first entry");
+        peer.call("ACK_DELIVERY", sid, {{1, stringTag(nextMessage.get("x-tinymq-ack"))}});
+
+        const auto browseDst = peer.queue(sid, "browse-size-boundary");
+        const auto browseSub = peer.consumer(sid, browseDst);
+        seedLocal(*fixture.exchange, "browse-size-boundary", "x");
+        const auto small = browse(peer, sid, browseDst);
+        const auto browseOverhead = browseNext(peer, sid, small).body.size() - 1;
+        ASSERT_LT(browseOverhead, 65536u);
+        closeBrowse(peer, sid, small);
+        const auto single = peer.receive(sid, browseSub);
+        peer.call("ACK_DELIVERY", sid, {{1, stringTag(single.get("x-tinymq-ack"))}});
+        seedLocal(*fixture.exchange, "browse-size-boundary", std::string(65536 - browseOverhead, 'c'));
+        const auto exactBrowser = browse(peer, sid, browseDst);
+        EXPECT_EQ(browseNext(peer, sid, exactBrowser).body.size(), 65536u);
+        closeBrowse(peer, sid, exactBrowser);
+        const auto popped = peer.receive(sid, browseSub);
+        peer.call("ACK_DELIVERY", sid, {{1, stringTag(popped.get("x-tinymq-ack"))}});
+        seedLocal(*fixture.exchange, "browse-size-boundary", std::string(65537 - browseOverhead, 'd'));
+        peer.call("BROWSE_OPEN", sid, {{1, stringTag(browseDst)}}, "limit");
+
+        const std::string fullDelivery(65536 - overhead, 't');
+        for (int i = 0; i < 65; ++i) {
+            seedLocal(*fixture.exchange, "socket-size-boundary", fullDelivery, Message::NOT_PERSISTENT);
+        }
+        std::set<std::string> tokens;
+        std::size_t retained = 0;
+        for (int i = 0; i < 64; ++i) {
+            const auto message = peer.receive(sid, outputSub);
+            EXPECT_EQ(message.body.size(), 65536u);
+            retained += message.body.size();
+            EXPECT_TRUE(tokens.insert(message.get("x-tinymq-ack")).second);
+        }
+        EXPECT_EQ(retained, 4u * 1024 * 1024);
+        peer.call("RECEIVE", sid, {{1, stringTag(outputSub)}}, "limit");
+        peer.call("ACK_DELIVERY", sid, {{1, stringTag(*tokens.begin())}});
+        const auto afterAck = peer.receive(sid, outputSub);
+        EXPECT_EQ(afterAck.body.size(), 65536u);
+        EXPECT_EQ(receivedText(afterAck.body), fullDelivery);
+
+        OperationsPeer handles(fixture.port);
+        handles.start();
+        const auto receiving = handles.session();
+        for (unsigned i = 0; i < 128; ++i) {
+            handles.queue(receiving, "handle-" + std::to_string(i));
+        }
+        handles.call("DESTINATION_OPEN", receiving, {{1, stringTag("queue")}, {2, stringTag("over")}}, "limit");
+        for (int i = 0; i < 31; ++i) {
+            const auto more = handles.session();
+            handles.call("SESSION_CLOSE", more);
+        }
+        handles.call("SESSION_OPEN", {}, {{1, stringTag("client")}}, "limit");
+    } catch (const RequiredOperationsUnsupported& error) {
+        ADD_FAILURE() << error.what();
+    }
+}
+
 std::optional<double> peakRssBytes() {
 #if defined(_WIN32)
     return std::nullopt;
@@ -1648,5 +3258,202 @@ void WireHandshakeProfile(benchmark::State& state) {
 }
 
 BENCHMARK(WireHandshakeProfile)->Iterations(1)->MeasureProcessCPUTime()->UseRealTime();
+
+enum class CrashOperation { commit, send, acknowledge, staged };
+
+struct CrashCase {
+    CrashOperation operation;
+    bool after;
+    std::optional<int> mode;
+};
+
+class TestEnvironment {
+public:
+    TestEnvironment(const char* name, const std::string& value)
+        : name_(name), previous_(Poco::Environment::get(name, "")) {
+        Poco::Environment::set(name_, value);
+    }
+    ~TestEnvironment() { Poco::Environment::set(name_, previous_); }
+
+private:
+    const char* name_;
+    std::string previous_;
+};
+
+void crashAtOperation(const std::string& path, CrashCase scenario) {
+    OperationEvents events;
+    ScriptedWriter writer;
+    writer.allow(std::numeric_limits<std::size_t>::max());
+    const auto exchange = std::make_shared<Exchange>(Poco::Path(path));
+    BrokerServer server(operationLimits(), OperationsFixture::dependencies(exchange, [&](BrokerDependencies& deps) {
+        deps.writer = [&](StreamSocket& socket, std::span<const std::byte> data) { return writer.write(socket, data); };
+        deps.observe_operations = [&](internal::WireOperationTestEvent event) {
+            const bool target = event.receipt_id == "crash-wire";
+            events.observe(event);
+            if (!target || scenario.operation == CrashOperation::commit) {
+                return;
+            }
+            if ((!scenario.after && event.point == Point::before_core) ||
+                (scenario.after && event.point == Point::completion_retired && event.result_ok)) {
+                std::_Exit(72);
+            }
+        };
+    }));
+    ReleaseOperations release{events};
+    OperationsPeer peer(server.startLoopback());
+    peer.start();
+    peer.call("CONNECTION_START");
+
+    const bool transactional = scenario.operation == CrashOperation::commit ||
+        scenario.operation == CrashOperation::staged;
+    const auto sid = peer.session(transactional ? "transacted" : "individual");
+    const auto q = peer.queue(sid, "crash-queue");
+    auto request = [&](std::string_view operation, WireFields fields = {}) {
+        return OperationsPeer::requestFrame(operation, sid, tmq(fields), "crash-wire");
+    };
+    std::string input;
+    switch (scenario.operation) {
+    case CrashOperation::commit:
+        peer.sendText(sid, q, "persistent", 2);
+        peer.sendText(sid, q, "nonpersistent", 1);
+        input = request("COMMIT");
+        break;
+    case CrashOperation::acknowledge: {
+        const auto sub = peer.consumer(sid, q);
+        peer.sendText(sid, q, "acknowledged", scenario.mode.value_or(2));
+        const auto message = peer.receive(sid, sub);
+        wireRequire(receivedText(message.body) == "acknowledged", "crash input was not delivered");
+        input = request("ACK_DELIVERY", {{1, stringTag(message.get("x-tinymq-ack"))}});
+        break;
+    }
+    case CrashOperation::send:
+    case CrashOperation::staged:
+        if (scenario.mode.has_value()) {
+            input = request("SEND", {{1, stringTag(q)}, {2, wireText("sent")}, {3, intTag(*scenario.mode)}});
+        } else {
+            input = request("SEND", {{1, stringTag(q)}, {2, wireText("sent")}});
+        }
+        break;
+    }
+    TestEnvironment crash("TINY_MQ_TEST_CRASH", scenario.operation == CrashOperation::commit ?
+        (scenario.after ? "commit:after-decision" : "commit:before-decision") : "");
+    events.hold("crash-wire");
+    writer.allow(receipt("crash-wire").size());
+    peer.write(input);
+    OperationsPeer::verifyReceipt(peer.read(), "crash-wire");
+    wireRequire(events.wait(Point::before_core, "crash-wire"), "worker barrier was never reached");
+    std::fputs("complete RECEIPT crash-wire\n", stderr);
+    std::fflush(stderr);
+    events.release("crash-wire");
+    peer.expectEof();
+    std::_Exit(74);
+}
+
+void verifyCrash(const std::string& path, CrashCase scenario, std::vector<std::string> expected) {
+    ASSERT_EXIT(crashAtOperation(path, scenario), ::testing::ExitedWithCode(72), "complete RECEIPT crash-wire");
+    if (!::testing::internal::InDeathTestChild()) {
+        EXPECT_EQ(storedMessages(path, "crash-queue"), expected);
+    }
+}
+
+void requireOperationsForCrashTest() {
+    OperationsFixture probe;
+    OperationsPeer peer(probe.port);
+    peer.start();
+}
+
+// REQ-73-2
+TEST(WireContractTest, CommitReplyLost) {
+    try {
+        requireOperationsForCrashTest();
+        OperationsStorage scratch;
+        const auto name = Poco::Environment::get("TINY_MQ_WIRE_CRASH_ROOT", scratch.path);
+        TestEnvironment root("TINY_MQ_WIRE_CRASH_ROOT", name);
+        GTEST_FLAG_SET(death_test_style, "threadsafe");
+        for (const bool after : {false, true}) {
+            SCOPED_TRACE(after);
+            verifyCrash(name + (after ? "-committed" : "-uncommitted"), {CrashOperation::commit, after, {}},
+                        after ? std::vector<std::string>{"persistent"} : std::vector<std::string>{});
+            if (!::testing::internal::InDeathTestChild()) {
+                std::filesystem::remove_all(name + (after ? "-committed" : "-uncommitted"));
+            }
+        }
+    } catch (const RequiredOperationsUnsupported& error) {
+        ADD_FAILURE() << error.what();
+    }
+}
+
+// REQ-73-2
+TEST(WireContractTest, SendAndAckReplyLost) {
+    try {
+        requireOperationsForCrashTest();
+        OperationsStorage scratch;
+        const auto name = Poco::Environment::get("TINY_MQ_WIRE_CRASH_ROOT", scratch.path);
+        TestEnvironment root("TINY_MQ_WIRE_CRASH_ROOT", name);
+        GTEST_FLAG_SET(death_test_style, "threadsafe");
+        unsigned index = 0;
+        const auto verify = [&](CrashCase scenario, std::vector<std::string> expected) {
+            const auto path = name + "-" + std::to_string(index++);
+            verifyCrash(path, scenario, std::move(expected));
+            if (!::testing::internal::InDeathTestChild()) {
+                std::filesystem::remove_all(path);
+            }
+        };
+        for (const bool after : {false, true}) {
+            SCOPED_TRACE(after);
+            for (const auto mode : {std::optional<int>{}, std::optional<int>{2}, std::optional<int>{1}}) {
+                SCOPED_TRACE(mode.value_or(0));
+                verify({CrashOperation::send, after, mode}, after && mode.value_or(2) == 2 ?
+                    std::vector<std::string>{"sent"} : std::vector<std::string>{});
+            }
+            for (const int mode : {1, 2}) {
+                SCOPED_TRACE(mode);
+                verify({CrashOperation::acknowledge, after, mode}, !after && mode == 2 ?
+                    std::vector<std::string>{"acknowledged"} : std::vector<std::string>{});
+            }
+        }
+        verify({CrashOperation::staged, true, 2}, {});
+    } catch (const RequiredOperationsUnsupported& error) {
+        ADD_FAILURE() << error.what();
+    }
+}
+
+void WireOperationsProfile(benchmark::State& state) {
+    try {
+        OperationsFixture fixture;
+        OperationsPeer peer(fixture.port);
+        peer.start();
+        peer.call("CONNECTION_START");
+        const auto sid = peer.session();
+        const auto q = peer.queue(sid, "wire-benchmark");
+        const auto sub = peer.consumer(sid, q);
+        const std::string text(256, 'x');
+        std::vector<double> durations;
+        for (auto iteration : state) {
+            (void)iteration;
+            const auto start = std::chrono::steady_clock::now();
+            peer.sendText(sid, q, text, static_cast<int>(state.range(0)));
+            wireRequire(receivedText(peer.receive(sid, sub).body) == text, "benchmark lost payload");
+            peer.call("ACK_SESSION", sid);
+            durations.push_back(std::chrono::duration<double, std::micro>(
+                std::chrono::steady_clock::now() - start).count());
+        }
+        std::sort(durations.begin(), durations.end());
+        const auto rss = peakRssBytes();
+        if (durations.empty() || !rss.has_value()) {
+            state.SkipWithError("cannot measure operations profile");
+            return;
+        }
+        state.SetItemsProcessed(static_cast<std::int64_t>(durations.size()));
+        state.counters["p95_round_trip_us"] = durations[(durations.size() - 1) * 95 / 100];
+        state.counters["p99_round_trip_us"] = durations[(durations.size() - 1) * 99 / 100];
+        state.counters["peak_rss_bytes"] = *rss;
+        state.counters["errors"] = 0;
+    } catch (const std::exception& error) {
+        state.SkipWithError(error.what());
+    }
+}
+
+BENCHMARK(WireOperationsProfile)->Arg(1)->Arg(2)->MeasureProcessCPUTime()->UseRealTime();
 
 }  // namespace

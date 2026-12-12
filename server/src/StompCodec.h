@@ -25,6 +25,8 @@ class StompCodec final {
   void eof() noexcept;
 
  private:
+  friend class StompConnection;
+  void enableOperations();
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

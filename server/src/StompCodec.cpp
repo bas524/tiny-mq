@@ -65,6 +65,7 @@ struct StompCodec::Impl {
   std::size_t headers = 0;
   std::optional<std::size_t> length;
   bool cr = false;
+  bool operations = false;
 
   explicit Impl(WireLimits settings) : limits(settings) {}
 
@@ -91,6 +92,7 @@ struct StompCodec::Impl {
         if (digit > budget || count > (budget - digit) / 10) { limit(); }
         count = count * 10 + digit;
       }
+      if (operations && frame.command == "SEND" && count > 65536) { limit(); }
       length = count;
       if (count == 0) { state = State::terminator; }
       break;
@@ -139,7 +141,10 @@ struct StompCodec::Impl {
     }
     if (used == limits.frame_bytes) { limit(); }
     ++used;
+    if (operations && (frame.command == "SEND" || frame.command == "SUBSCRIBE") &&
+        (state == State::headers || state == State::command) && used + 1 > 2048) { limit(); }
     if (state == State::body) {
+      if (operations && frame.command == "SEND" && frame.body.size() == 65536 && c != 0) { limit(); }
       if (!length && c == 0) { complete(callback); return; }
       frame.body.push_back(static_cast<std::byte>(c));
       if (length && frame.body.size() == *length) { state = State::terminator; }
@@ -172,5 +177,6 @@ void StompCodec::feed(std::span<const std::byte> bytes,
                       const std::function<void(StompFrame&&)>& completed) {
   for (auto value : bytes) { impl_->byte(std::to_integer<unsigned char>(value), completed); }
 }
+void StompCodec::enableOperations() { impl_->operations = true; }
 void StompCodec::eof() noexcept { impl_->reset(); }
 }  // namespace tiny_mq

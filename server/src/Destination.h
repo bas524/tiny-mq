@@ -55,6 +55,9 @@ class DeliveryState {
                      const std::atomic_bool& started,
                      const std::function<bool(const Message&)>* check, bool& incompatible, bool noWaitForLock);
   std::vector<Message::Ptr> snapshot(const Selector* selector);
+  std::optional<std::vector<Message::Ptr>> snapshotBounded(
+      const Selector* selector, std::size_t maxCount, std::size_t maxEncodedBytes,
+      const std::function<std::optional<std::size_t>(const Message&)>& encodedSize);
   void close();
   bool isClosed() const { return _closed.load(std::memory_order_acquire); }
 
@@ -76,7 +79,7 @@ class DeliveryState {
     Message::Ptr recoveryView;
   };
 
-  void insert(Message::Ptr&& message, bool special);
+  void insert(Message::Ptr&& message, bool special, bool wireRecover = false);
   void notifyInserted(const Message& message);
   using ReceiveDeadline = std::chrono::steady_clock::time_point;
   static void armReceiveTimeout(int64_t timeout, ReceiveDeadline& deadline);
@@ -168,6 +171,12 @@ class Destination : public std::enable_shared_from_this<Destination> {
   RedeliveryPolicy redeliveryPolicy() const;
 
  private:
+  // Scoped by the explicit operations-v1 RECOVER call on its worker.
+  // Pins only immediate origin returns; scheduled retries and DLQ use FIFO.
+  static thread_local std::vector<Message::Ptr>* _wireRecoverReturns;
+  friend class StompConnection;
+  friend class DeliveryState;
+
   using Storage = linear_storage::ConcurrentLinearStorage;
 
   struct Subscription {

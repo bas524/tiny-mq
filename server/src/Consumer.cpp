@@ -79,6 +79,24 @@ ReceiveBodyResult Consumer::receiveChecked(const std::function<bool(const Messag
   return result;
 }
 
+WireReceiveResult Consumer::receiveWireNoWait(const std::function<bool(const Message&)>& fits) {
+  if (!fits) throw std::invalid_argument("wire receive predicate is empty");
+  std::chrono::steady_clock::time_point deadline;
+  std::unique_lock lock(_queue->_mutex, std::try_to_lock);
+  if (!lock.owns_lock()) {
+    checkContendedReceiveAdmission();
+    return {};
+  }
+  checkReceiveAdmission();
+  ReceiveBodyDisposition disposition = ReceiveBodyDisposition::empty;
+  auto message = receiveImpl<false, true, true>(0, deadline, std::move(lock), &fits, &disposition);
+  if (disposition == ReceiveBodyDisposition::incompatible) {
+    return {WireReceiveResult::Status::limit, {}};
+  }
+  if (!message) return {};
+  return {WireReceiveResult::Status::delivered, std::move(message)};
+}
+
 [[gnu::noinline]] bool Consumer::lockContendedReceive(std::unique_lock<DestinationMutex>& lock, int64_t timeout,
                                                       std::chrono::steady_clock::time_point& deadline) {
   if (timeout == 0) {
@@ -122,7 +140,7 @@ void Consumer::checkReceiveAdmission() const {
   if (_session->_dispatch.hasListeners()) [[unlikely]] throw IllegalStateException("session has message listeners");
 }
 
-template<bool listener, bool checked>
+template<bool listener, bool checked, bool wire>
 [[gnu::noinline]]
 Message::Ptr Consumer::receiveImpl(int64_t timeout, std::chrono::steady_clock::time_point deadline,
                                    std::unique_lock<DestinationMutex> lock,
@@ -155,7 +173,7 @@ Message::Ptr Consumer::receiveImpl(int64_t timeout, std::chrono::steady_clock::t
     if (lock.owns_lock()) lock.unlock();
     flushPendingAcks();
   }
-  const auto* readyCheck = checked && (automatic || dups) ? predicate : nullptr;
+  const auto* readyCheck = checked && (wire || automatic || dups) ? predicate : nullptr;
   bool incompatible = false;
   for (;;) {
     auto message = lock.owns_lock()

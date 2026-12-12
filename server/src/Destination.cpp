@@ -52,11 +52,26 @@ void DeliveryState::enqueue(Message::Ptr message) {
   insert(std::move(message), special);
 }
 
-void DeliveryState::insert(Message::Ptr&& message, bool special) {
+thread_local std::vector<Message::Ptr>* Destination::_wireRecoverReturns = nullptr;
+
+void DeliveryState::insert(Message::Ptr&& message, bool special, bool wireRecover) {
   std::lock_guard lock(_mutex);
   if (_closed.load(std::memory_order_relaxed)) return;
   const auto band = std::clamp(message->jmsHeaders.priority, 0, QueueT::kBands - 1);
-  const auto& added = _bands[band].emplace_back(std::move(message));
+  auto& messages = _bands[band];
+  if (wireRecover) {
+    // Only this invocation's immediate origin returns form the prefix.
+    // Session::returnClaims already supplies their receive order.
+    auto& returned = *Destination::_wireRecoverReturns;
+    const auto position = std::find_if(messages.begin(), messages.end(), [&](const auto& queued) {
+      return std::find(returned.begin(), returned.end(), queued) == returned.end();
+    });
+    returned.push_back(message);
+    messages.insert(position, std::move(message));
+  } else {
+    messages.push_back(std::move(message));
+  }
+  const auto& added = wireRecover ? Destination::_wireRecoverReturns->back() : messages.back();
   _nonEmpty |= 1u << band;
   if (special) [[unlikely]] ++_special;
   if (!_listeners.empty() || !_waiters.empty()) [[unlikely]] notifyInserted(*added);
@@ -261,15 +276,29 @@ Message::Ptr DeliveryState::waitForClaim(std::unique_lock<DestinationMutex>& loc
 }
 
 std::vector<Message::Ptr> DeliveryState::snapshot(const Selector* selector) {
+  return *snapshotBounded(selector, std::numeric_limits<std::size_t>::max(),
+                          std::numeric_limits<std::size_t>::max(),
+                          [](const Message&) -> std::optional<std::size_t> { return 0; });
+}
+
+std::optional<std::vector<Message::Ptr>> DeliveryState::snapshotBounded(
+    const Selector* selector, std::size_t maxCount, std::size_t maxEncodedBytes,
+    const std::function<std::optional<std::size_t>(const Message&)>& encodedSize) {
+  if (!encodedSize) throw std::invalid_argument("snapshot size callback is empty");
   std::lock_guard lock(_mutex);
   if (_closed) throw IllegalStateException("destination is deleted");
   const auto now = DeliveryClock::now();
   std::vector<Message::Ptr> messages;
   bool recovered = false;
+  std::size_t encodedBytes = 0;
   for (auto band = _bands.rbegin(); band != _bands.rend(); ++band) {
     for (const auto& message : *band) {
       if (!reservationFor(*message) && message->isPublished() && !message->isExpired(now) &&
           (!selector || selector->matches(*message))) {
+        if (messages.size() == maxCount) return std::nullopt;
+        const auto size = encodedSize(*message);
+        if (!size || *size > maxEncodedBytes - encodedBytes) return std::nullopt;
+        encodedBytes += *size;
         recovered |= message->_recoveryBatch != 0;
         messages.push_back(message->copy());
       }
@@ -829,6 +858,12 @@ void Destination::retry(const std::shared_ptr<DeliveryState>& queue, Storage* st
   message->jmsHeaders.redelivered = true;
   message->jmsHeaders.deliveryCount = state.count;
   message->_nextRedeliveryAt = state.nextRedeliveryAt;
-  enqueueOrSchedule(queue, std::move(message));
+  if (_wireRecoverReturns && !restoring &&
+      std::max(message->jmsHeaders.deliveryTime, message->_nextRedeliveryAt) <= now) {
+    const bool special = message->_publication || message->_recoveryBatch;
+    queue->insert(std::move(message), special, true);
+  } else {
+    enqueueOrSchedule(queue, std::move(message));
+  }
 }
 }  // namespace tiny_mq
