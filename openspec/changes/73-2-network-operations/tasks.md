@@ -99,19 +99,19 @@ Security и актуальные замеры профиля C++. Reviewer св�
 ## Work
 
 - [x] Согласовать v0.15 и ADR-0011, включая границу подготовки, режимы ACK и Scope.
-- [ ] Подготовить каркас, независимо зафиксировать защищённые тесты и записать поведенческий red.
-- [ ] Выполнить первый проход: две сетевые сессии, SEND/RECEIVE/ACK_SESSION в client, SEND/RECEIVE/COMMIT в transacted и инъекция потери ответа.
-- [ ] Закрыть остальную матрицу: receive, варианты подписок, selector, browse, rollback, очистка объектов.
-- [ ] Проверить совместимость с REQ-73-1, выполнить независимые шлюзы и обновить руководство клиента.
+- [x] Подготовить каркас, независимо зафиксировать защищённые тесты и записать поведенческий red.
+- [x] Выполнить первый проход: две сетевые сессии, SEND/RECEIVE/ACK_SESSION в client, SEND/RECEIVE/COMMIT в transacted и инъекция потери ответа.
+- [x] Закрыть остальную матрицу: receive, варианты подписок, selector, browse, rollback, очистка объектов.
+- [x] Проверить совместимость с REQ-73-1, выполнить независимые шлюзы и обновить руководство клиента.
 
 ## Results
 
 ```json
-{"status":"draft","code_head":"4631be4d63b3e39d88546030245f5fffbba64783","evidence":[]}
+{"status":"verified","code_head":"78aae7195b99aef3aaa4fa7738db7cdc276398c4","evidence":["benchmarks/baseline.md","docs/client-guide.md","handoffs/current/73/logs/owner-acceptance.json"]}
 ```
 
 ## Owner decisions
 
 ```json
-[{"kind":"architecture","status":"approved","source":"handoffs/current/73-2/owner-v05.json","subject":"Два решения v0.5: обычный RECEIPT и отдельный MESSAGE, один допуск на TCP и busy; полный снимок v0.15 подлежит отдельному согласованию."},{"kind":"architecture","status":"approved","source":"handoffs/current/73-2/owner-approval-v015.json","subject":"Owner согласовал REQ-73-2 v0.15 (626c55d767977465bb3ab9830405c8f5bd03d1ef0155f6e4771badb39301ad18), ADR-0011 и отдельную подготовку каркаса, защищённых тестов и поведенческого red."}]
+[{"kind":"architecture","status":"approved","source":"handoffs/current/73-2/owner-v05.json","subject":"Два решения v0.5: обычный RECEIPT и отдельный MESSAGE, один допуск на TCP и busy; полный снимок v0.15 подлежит отдельному согласованию."},{"kind":"architecture","status":"approved","source":"handoffs/current/73-2/owner-approval-v015.json","subject":"Owner согласовал REQ-73-2 v0.15 (626c55d767977465bb3ab9830405c8f5bd03d1ef0155f6e4771badb39301ad18), ADR-0011 и отдельную подготовку каркаса, защищённых тестов и поведенческого red."},{"kind":"acceptance","status":"approved","source":"handoffs/current/73/logs/owner-acceptance.json","subject":"Owner принял REQ-73-2 v0.15 12.12.2026. Проверенный снимок 17a33e9a97df7d5a9a6cf4bb26721d012db63f2944d590130c05e0fba613372b."},{"kind":"acceptance","status":"approved","source":"benchmarks/baseline.md","subject":"Owner отдельно принял первый WireOperationsProfile для REQ-73-2 12.12.2026, замер 20261212T165639Z-da9diaji."}]
 ```
