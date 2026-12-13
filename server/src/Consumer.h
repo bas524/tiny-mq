@@ -19,6 +19,11 @@ struct ReceiveBodyResult {
   Message::Ptr message;
 };
 
+struct WireReceiveResult {
+  enum class Status { empty, delivered, limit } status = Status::empty;
+  Message::Ptr message;
+};
+
 class Consumer {
  public:
   using Ptr = std::shared_ptr<Consumer>;
@@ -28,6 +33,7 @@ class Consumer {
   Message::Ptr receive();
   Message::Ptr receive(int64_t timeout);
   Message::Ptr receiveNoWait();
+  WireReceiveResult receiveWireNoWait(const std::function<bool(const Message&)>& fits);
   ReceiveBodyResult receiveChecked(const std::function<bool(const Message&)>& predicate,
                                    int64_t usec_timeout = 10000000);
   void close();
@@ -47,7 +53,7 @@ class Consumer {
   void checkContendedReceiveAdmission();
   bool lockContendedReceive(std::unique_lock<DestinationMutex>& lock, int64_t timeout,
                             std::chrono::steady_clock::time_point& deadline);
-  template<bool listener, bool checked>
+  template<bool listener, bool checked, bool wire = false>
   Message::Ptr receiveImpl(int64_t timeout, std::chrono::steady_clock::time_point deadline,
                            std::unique_lock<DestinationMutex> lock, const std::function<bool(const Message&)>* predicate,
                            ReceiveBodyDisposition* disposition = nullptr);

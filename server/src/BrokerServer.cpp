@@ -13,6 +13,9 @@
 #include <cerrno>
 #include <climits>
 #include <deque>
+#include <condition_variable>
+#include <mutex>
+#include <array>
 #include <map>
 #include <thread>
 #include <utility>
@@ -44,9 +47,15 @@ struct BrokerServer::Impl {
     Impl& owner;
     explicit Reactor(Impl& instance) : owner(instance) {}
     void run() override { owner.run(); }
-    Poco::Net::PollSet::SocketModeMap poll(Poco::Timespan timeout) {
-      return const_cast<Poco::Net::PollSet&>(getPollSet()).poll(timeout);
+    Poco::Net::PollSet& pollSet() {
+      return const_cast<Poco::Net::PollSet&>(getPollSet());
     }
+    Poco::Net::PollSet::SocketModeMap poll(Poco::Timespan timeout) {
+      auto ready = pollSet().poll(timeout);
+      owner.pollRemovalsPending = false;
+      return ready;
+    }
+
     void ready(const Poco::Net::Socket& socket, int flags) {
       if (flags & Poco::Net::PollSet::POLL_READ) {
         dispatch(socket, static_cast<Poco::Net::SocketNotification*>(getReadableNotification()));
@@ -103,6 +112,76 @@ struct BrokerServer::Impl {
   std::uint64_t nextGeneration = 1;
   std::map<std::uint64_t, std::unique_ptr<Registration>> peers;
   bool acceptReady = false;
+  bool pollRemovalsPending = false;
+  struct Job {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::jthread thread;
+    std::function<void()> work, complete;
+    std::uint64_t generation = 0;
+    bool assigned = false, ready = false, stopping = false;
+  };
+  std::array<Job,4> jobs;
+  std::mutex cleanupMutex;
+  std::deque<std::function<void()>> cleanups;
+  void enqueueCleanup(std::function<void()> cleanup) {
+    std::lock_guard lock(cleanupMutex); cleanups.push_back(std::move(cleanup)); reactor->wakeUp();
+  }
+  void pumpCleanups() {
+    std::lock_guard lock(cleanupMutex);
+    while(!cleanups.empty()) {
+      if(!submit(0,cleanups.front(),[]{})) { break; }
+      cleanups.pop_front();
+    }
+  }
+  bool outstanding() {
+    { std::lock_guard lock(cleanupMutex); if(!cleanups.empty()) { return true; } }
+    for(auto& job:jobs) { std::lock_guard lock(job.mutex); if(job.assigned) { return true; } }
+    return false;
+  }
+  void startJobs() {
+    for(auto& job:jobs) {
+      job.thread=std::jthread([this,&job] {
+        std::unique_lock lock(job.mutex);
+        for(;;) {
+          job.changed.wait(lock,[&job]{ return job.stopping || (job.assigned && !job.ready); });
+          if(job.stopping) { return; }
+          auto work=std::move(job.work);
+          lock.unlock();
+          try { work(); } catch(...) {}
+          work={};
+          lock.lock(); job.ready=true; job.changed.notify_all();
+          reactor->wakeUp();
+          job.changed.wait(lock,[&job]{ return job.stopping || !job.ready; });
+        }
+      });
+    }
+  }
+  bool submit(std::uint64_t id, std::function<void()> work, std::function<void()> complete) {
+    for(auto& job:jobs) {
+      std::lock_guard lock(job.mutex);
+      if(!job.assigned) {
+        job.generation=id; job.complete=std::move(complete); job.work=std::move(work);
+        job.assigned=true; job.changed.notify_one(); return true;
+      }
+    }
+    return false;
+  }
+  void completions(bool wait = false) {
+    for(auto& job:jobs) {
+      std::unique_lock lock(job.mutex);
+      if(wait) { job.changed.wait(lock,[&job]{ return !job.assigned || job.ready; }); }
+      if(job.assigned && job.ready) {
+        const auto id=job.generation; auto complete=std::move(job.complete);
+        job.assigned=false; job.ready=false; job.changed.notify_one(); lock.unlock();
+        try { complete(); if(peers.contains(id) && !peers.at(id)->draining) { event(id,WireTimer{}); } } catch(...) { close(id); }
+      }
+    }
+  }
+  void stopJobs() {
+    for(auto& job:jobs) { std::lock_guard lock(job.mutex); job.stopping=true; job.changed.notify_one(); }
+    for(auto& job:jobs) { if(job.thread.joinable()) { job.thread.join(); } }
+  }
 
   Impl(WireLimits settings, BrokerDependencies injected)
       : limits(settings), dependencies(std::move(injected)) {}
@@ -114,31 +193,42 @@ struct BrokerServer::Impl {
     Poco::AutoPtr<Poco::Net::ReadableNotification> hold(notification);
     acceptReady = true;
   }
+  static int pollMode(const Registration& peer) {
+    using Poco::Net::PollSet;
+    return PollSet::POLL_ERROR | (peer.draining ? 0 : PollSet::POLL_READ) |
+        (peer.pending ? PollSet::POLL_WRITE : 0);
+  }
   void watch(Registration& peer) {
     using namespace Poco::Net;
-    if (!peer.draining && !peer.readRegistered) {
+    // Observers live until close. Toggle polling interest, not observers:
+    // addEventHandler adds another BSD poll record even for an existing fd.
+    const bool initial = !peer.readRegistered;
+    if (!peer.readRegistered) {
       reactor->addEventHandler(peer.socket, Poco::Observer<Registration, ReadableNotification>(peer, &Registration::readable));
       peer.readRegistered = true;
-    } else if (peer.draining && peer.readRegistered) {
-      reactor->removeEventHandler(peer.socket, Poco::Observer<Registration, ReadableNotification>(peer, &Registration::readable));
-      peer.readRegistered = false;
     }
     if (!peer.errorRegistered) {
       reactor->addEventHandler(peer.socket, Poco::Observer<Registration, ErrorNotification>(peer, &Registration::failed));
       peer.errorRegistered = true;
     }
-    if (peer.pending && !peer.writeRegistered) {
+    if (!peer.writeRegistered) {
       reactor->addEventHandler(peer.socket, Poco::Observer<Registration, WritableNotification>(peer, &Registration::writable));
       peer.writeRegistered = true;
-    } else if (!peer.pending && peer.writeRegistered) {
-      reactor->removeEventHandler(peer.socket, Poco::Observer<Registration, WritableNotification>(peer, &Registration::writable));
-      peer.writeRegistered = false;
+    }
+    if (initial) {
+      // BSD add() accumulates observer masks in a deferred entry. Remove it
+      // before installing the exact initial mask; update() cannot see it yet.
+      reactor->pollSet().remove(peer.socket);
+      reactor->pollSet().add(peer.socket, pollMode(peer));
+    } else {
+      reactor->pollSet().update(peer.socket, pollMode(peer));
     }
   }
   void close(std::uint64_t id) noexcept {
     const auto found = peers.find(id);
     if (found == peers.end()) { return; }
     auto& peer = *found->second;
+    pollRemovalsPending = true;
     // Unregister before close/destruction. No descriptor lookup can select a new generation.
     try {
       using namespace Poco::Net;
@@ -152,6 +242,7 @@ struct BrokerServer::Impl {
         reactor->removeEventHandler(peer.socket, Poco::Observer<Registration, ErrorNotification>(peer, &Registration::failed));
       }
     } catch (...) {}
+    if (auto* stomp = dynamic_cast<StompConnection*>(peer.protocol.get())) { stomp->retireTransport(); }
     peer.deadline.reset();
     try { peer.socket.close(); } catch (...) {}
     peers.erase(found);
@@ -193,6 +284,12 @@ struct BrokerServer::Impl {
       auto protocol = dependencies.factory(limits, now);
       if (!protocol) { socket.close(); return; }
       const auto id = nextGeneration++;
+      if (dependencies.exchange) {
+        if (auto* stomp = dynamic_cast<StompConnection*>(protocol.get())) {
+          stomp->bindExchange(*dependencies.exchange);
+          stomp->bindRuntime(id,[this,id](auto work,auto complete) { return submit(id,std::move(work),std::move(complete)); },dependencies,[this](auto cleanup) { enqueueCleanup(std::move(cleanup)); });
+        }
+      }
       auto peer = std::make_unique<Registration>(*this, id, std::move(socket));
       peer->protocol = std::move(protocol);
       peers.emplace(id, std::move(peer));
@@ -250,7 +347,10 @@ struct BrokerServer::Impl {
   void run() noexcept {
     try {
       while (!stopping.load()) {
+        completions();
+        pumpCleanups();
         auto wait = std::chrono::microseconds(1000000);
+
         const auto now = dependencies.clock();
         for (const auto& [id, peer] : peers) {
           static_cast<void>(id);
@@ -290,10 +390,20 @@ struct BrokerServer::Impl {
           if (peers.contains(id) && std::exchange(peers.at(id)->writeReady, false)) { write(id); }
         }
         // Accept after handling the old readiness snapshot prevents descriptor aliasing.
-        if (std::exchange(acceptReady, false) && !stopping.load()) { accept(); }
+        if (std::exchange(acceptReady, false) && !stopping.load()) {
+          if (pollRemovalsPending) {
+            // BSD add() cancels a deferred removal of the same fd. Materialize
+            // removals before accept can reuse it. Discarded readiness is
+            // level-triggered and will be observed by the next normal poll.
+            static_cast<void>(reactor->poll(Poco::Timespan(0)));
+          }
+          accept();
+        }
       }
     } catch (...) {}
     shutdown();
+    while(outstanding()) { pumpCleanups(); completions(true); }
+    stopJobs();
   }
 };
 
@@ -329,6 +439,7 @@ std::uint16_t BrokerServer::startLoopback() {
   const auto port = impl_->listener->address().port();
   impl_->reactor->addEventHandler(*impl_->listener,
       Poco::Observer<Impl, Poco::Net::ReadableNotification>(*impl_, &Impl::accepting));
+  impl_->startJobs();
   impl_->started = true;
   impl_->worker = std::jthread([this] { impl_->reactor->run(); });
   return port;

@@ -6,8 +6,11 @@
 #include <Poco/Net/StreamSocket.h>
 #include <functional>
 #include <memory>
+#include <string_view>
 
 namespace tiny_mq {
+
+class Exchange;
 
 using WireFactory = std::function<std::unique_ptr<WireConnection>(const WireLimits&, WireTime)>;
 using WireClock = std::function<WireTime()>;
@@ -18,10 +21,35 @@ struct WireWriteResult {
 };
 using WireWriter = std::function<WireWriteResult(Poco::Net::StreamSocket&, std::span<const std::byte>)>;
 
+#ifdef ENABLE_TESTS
+namespace internal {
+enum class WireOperationTestPoint {
+  before_core,
+  disconnect_cutoff,
+  completion_retired
+};
+struct WireOperationTestEvent {
+  WireOperationTestPoint point;
+  std::uint64_t generation;
+  std::string_view receipt_id;
+  bool result_ok = false;
+};
+using WireOperationObserver = std::function<void(WireOperationTestEvent)>;
+using WireBusyBudgetClamp = std::function<std::size_t(
+    std::uint64_t generation, std::string_view receipt_id,
+    std::size_t available_bytes, std::size_t refusal_pair_bytes)>;
+}  // namespace internal
+#endif
+
 struct BrokerDependencies {
   WireFactory factory;
   WireClock clock;
   WireWriter writer;
+  std::shared_ptr<Exchange> exchange = {};
+#ifdef ENABLE_TESTS
+  internal::WireOperationObserver observe_operations = {};
+  internal::WireBusyBudgetClamp clamp_busy_budget = {};
+#endif
 };
 
 class BrokerServer final {

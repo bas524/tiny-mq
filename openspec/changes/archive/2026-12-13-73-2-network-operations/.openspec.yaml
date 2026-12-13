@@ -1,0 +1,7 @@
+schema: aef
+task_ref: openspec/changes/archive/2026-12-13-73-2-network-operations/proposal.md
+status: draft
+version: 0.15
+review_date: 2026-12-06
+origin_task_ref: openspec/changes/73-2-network-operations/proposal.md
+origin_material_hash: d51290af1bfe9cc4abd30ad51aae23712495293ac0a4327ac75ba76c80d1f1f2

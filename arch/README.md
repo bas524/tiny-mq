@@ -34,6 +34,7 @@ Java SE, XA, Jakarta EE и HA входят в будущие профили вы
 | [0008](0008-header-and-cached-bytes-invariant.md) | Заголовки сообщения и `_cachedStorageBytes` меняются только вместе | accepted |
 | [0009](0009-destination-claim-and-ownership.md) | Атомарный claim и владение очередью подписки | accepted |
 | [0010](0010-atomic-local-delivery.md) | Решение локальной транзакции и восстановление доставки | accepted (Owner R1, 2026-11-19; [бриф](../docs/reviews/72-jakarta-delivery.brief.md)) |
+| [0011](0011-stomp-operations-profile.md) | Прикладные операции tiny-mq поверх STOMP 1.2 | accepted (Owner R1, 2026-12-06) |
 
 ## Шаблон нового ADR
 
