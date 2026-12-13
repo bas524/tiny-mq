@@ -10,13 +10,13 @@ Owner: Alexander B. Дата: 2026-12-04.
 После [PR №18](https://github.com/bas524/tiny-mq/pull/18) сетевой клиент
 устанавливает сеанс STOMP 1.2 и завершает его по loopback. Отправка,
 получение и транзакция выполняются через локальный C++ API.
-[REQ-73-2](../../../docs/jms-spec/73-jakarta-broker-transport.md#requirement-сетевые-команды-и-итог-операции)
+[REQ-73-2](../../../../docs/jms-spec/73-jakarta-broker-transport.md#requirement-сетевые-команды-и-итог-операции)
 добавляет сетевой способ выполнить эти операции и различить их результаты.
 
 ## Outcome
 
 Независимый клиент на любом языке выполняет операции через опубликованный
-версионированный контракт. [ADR-0011](../../../arch/0011-stomp-operations-profile.md)
+версионированный контракт. [ADR-0011](../../../../arch/0011-stomp-operations-profile.md)
 фиксирует предлагаемое отступление от исторической карты STOMP.
 Один TCP-клиент открывает две сессии, выполняет
 отправку, получение, квитирование и локальную транзакцию через действующее
@@ -25,7 +25,7 @@ Owner: Alexander B. Дата: 2026-12-04.
 
 ## Constraints
 
-- База — STOMP 1.2, `WireConnection` и существующий контракт [REQ-73-1](../../../docs/jms-spec/73-jakarta-broker-transport.md#requirement-совместимый-handshake-и-кадрирование).
+- База — STOMP 1.2, `WireConnection` и существующий контракт [REQ-73-1](../../../../docs/jms-spec/73-jakarta-broker-transport.md#requirement-совместимый-handshake-и-кадрирование).
 - REQ-73-2 работает через согласованное расширение. Сеанс обычного клиента
   сохраняет поведение REQ-73-1. Слушатель остаётся на loopback.
 - Используются существующие `Connection`, `Session` и типы конверта
@@ -34,7 +34,7 @@ Owner: Alexander B. Дата: 2026-12-04.
   слушателя за пределами loopback требуют отдельного решения.
 - Автоматический повтор неизвестной команды, серверные XA, TLS и роли
   доступа относятся к отдельным контрактам. Ограничения и замеры следуют
-  [INT-01](../../../requirements/intents/INT-01-jakarta-messaging.md).
+  [INT-01](../../../../requirements/intents/INT-01-jakarta-messaging.md).
 
 ## Success criteria
 

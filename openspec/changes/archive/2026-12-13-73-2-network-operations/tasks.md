@@ -8,7 +8,7 @@ R2 для подготовки и реализации после утвержд
 
 ## Stop-conditions
 
-Автор начинает после независимой критики, согласования [ADR-0011](../../../arch/0011-stomp-operations-profile.md)
+Автор начинает после независимой критики, согласования [ADR-0011](../../../../arch/0011-stomp-operations-profile.md)
 и зафиксированного [поведенческого red](#подготовка-поведенческого-red).
 В согласование входят [байтовая таблица](design.md#байтовая-таблица-operations-v1),
 пределы исполнения, предлагаемые дополнения ядра и граница подготовки. При расширении Scope остановить редактирование и согласовать
@@ -113,5 +113,5 @@ Security и актуальные замеры профиля C++. Reviewer св�
 ## Owner decisions
 
 ```json
-[{"kind":"architecture","status":"approved","source":"handoffs/current/73-2/owner-v05.json","subject":"Два решения v0.5: обычный RECEIPT и отдельный MESSAGE, один допуск на TCP и busy; полный снимок v0.15 подлежит отдельному согласованию."},{"kind":"architecture","status":"approved","source":"handoffs/current/73-2/owner-approval-v015.json","subject":"Owner согласовал REQ-73-2 v0.15 (626c55d767977465bb3ab9830405c8f5bd03d1ef0155f6e4771badb39301ad18), ADR-0011 и отдельную подготовку каркаса, защищённых тестов и поведенческого red."},{"kind":"acceptance","status":"approved","source":"handoffs/current/73/logs/owner-acceptance.json","subject":"Owner принял REQ-73-2 v0.15 12.12.2026. Проверенный снимок 17a33e9a97df7d5a9a6cf4bb26721d012db63f2944d590130c05e0fba613372b."},{"kind":"acceptance","status":"approved","source":"benchmarks/baseline.md","subject":"Owner отдельно принял первый WireOperationsProfile для REQ-73-2 12.12.2026, замер 20261212T165639Z-da9diaji."}]
+[{"kind":"architecture","status":"approved","source":"handoffs/current/73-2/owner-v05.json","subject":"Два решения v0.5: обычный RECEIPT и отдельный MESSAGE, один допуск на TCP и busy; полный снимок v0.15 подлежит отдельному согласованию."},{"kind":"architecture","status":"approved","source":"handoffs/current/73-2/owner-approval-v015.json","subject":"Owner согласовал REQ-73-2 v0.15 (626c55d767977465bb3ab9830405c8f5bd03d1ef0155f6e4771badb39301ad18), ADR-0011 и отдельную подготовку каркаса, защищённых тестов и поведенческого red."},{"kind":"acceptance","status":"approved","source":"handoffs/current/73/logs/owner-acceptance.json","subject":"Owner принял REQ-73-2 v0.15 12.12.2026. Проверенный снимок 17a33e9a97df7d5a9a6cf4bb26721d012db63f2944d590130c05e0fba613372b."},{"kind":"acceptance","status":"approved","source":"benchmarks/baseline.md","subject":"Owner отдельно принял первый WireOperationsProfile для REQ-73-2 12.12.2026, замер 20261212T165639Z-da9diaji."},{"kind":"archive","status":"approved","source":"openspec/changes/archive/2026-12-13-73-2-network-operations/acceptance.md","subject":"Owner подтвердил архивирование принятого REQ-73-2 13.12.2026."}]
 ```
