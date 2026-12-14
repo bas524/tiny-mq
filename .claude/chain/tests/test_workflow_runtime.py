@@ -450,6 +450,59 @@ class WorkflowRuntimeTest(unittest.TestCase):
         with self.assertRaises(ValueError): self.runtime.archive(self.change)
         self.assertTrue(self.runtime.status(self.change)['audit_location'])
 
+    def test_archive_initializes_openspec_and_validates_before_audit(self):
+        """REQ-79-6: a fresh validator can reject and then archive a corrected change."""
+        import openspec
+        from workflow_contract import load_contract
+        from workflow_runtime import sha
+
+        explanation = self.f.change / 'acceptance.md'
+        explanation.write_text('Independent explanation\n')
+        audit = self.runtime._audit_directory(self.change)
+        facts = self.f.root / 'openspec/specs'
+        fact = facts / 'demo/spec.md'
+        invalid_fact = facts / 'invalid/spec.md'
+        invalid_fact.parent.mkdir(parents=True)
+        invalid_fact.write_text('# Missing required OpenSpec sections\n')
+
+        def approve_archive():
+            state = self.runtime._read(self.change)
+            state['acceptance_hash'] = sha(explanation)
+            state['acceptance_material_hash'] = load_contract(self.f.proposal)['material_hash']
+            state['attempts'] = [{'stage': 'explainer', 'result': {'exit_code': 0}}]
+            state['pending_decision'] = self.runtime._pending(state, 'acceptance')
+            state['state'] = 'waiting'
+            self.runtime._save(self.change, state)
+            self.approve_pending()
+            self.approve_pending()
+
+        def archive_with_fresh_validator():
+            with patch.multiple(openspec, ROOT=self.f.root, OS_DIR=None, SPECS=None,
+                                CHANGES=None, ARCHIVE=None):
+                return self.runtime.archive(self.change)
+
+        # Keep real Owner decisions and acceptance checks. Supply only the
+        # successful independent model/check gate that a test-only state cannot attain.
+        with patch.object(self.runtime, '_release_ready', return_value=True), patch.dict('os.environ', {'OPENSPEC_DIR': 'openspec'}):
+            approve_archive()
+            state_before = self.runtime._read(self.change)
+            with self.assertRaisesRegex(ValueError, 'OpenSpec validation failed'):
+                archive_with_fresh_validator()
+            self.assertFalse(audit.exists())
+            self.assertFalse(fact.exists())
+            self.assertTrue(self.f.change.is_dir())
+            self.assertEqual(self.runtime._read(self.change), state_before)
+
+            invalid_fact.unlink()
+            approve_archive()
+            result = archive_with_fresh_validator()
+
+        self.assertEqual(result['state'], 'complete')
+        self.assertFalse(self.f.change.exists())
+        self.assertIn('ID: `REQ-79-1`', fact.read_text())
+        self.assertTrue(load_contract(Path(result['archive']) / 'proposal.md', historical=True)['read_only'])
+        self.assertEqual(self.runtime.audit(self.change)['technical_verdict'], 'passed')
+
     def test_migration_gate_and_legacy_preservation(self):
         """REQ-79-7: replacement and Owner decisions are prerequisites, old controls remain."""
         for _ in range(2): self.runtime.next(self.change)

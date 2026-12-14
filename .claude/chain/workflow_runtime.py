@@ -1410,6 +1410,12 @@ print('''+repr('NATIVE_DENIALS_VERIFIED '+marker)+''')
             destination=source.parent/'archive'/(datetime.date.today().isoformat()+'-'+change)
             if destination.exists():
                 raise ValueError('archive destination exists')
+            import openspec
+            openspec.init_dirs()
+            if openspec.OS_DIR.resolve() != source.parent.parent.resolve():
+                raise ValueError('OpenSpec directory differs from the Native Runtime worktree')
+            if openspec.validate(change):
+                raise ValueError('OpenSpec validation failed')
             converted=rebase_archive_links(source,destination)
             # Stable audit lies in git-common-dir, outside this temporary worktree; never just a symlink.
             audit=self._audit_directory(change)
@@ -1442,13 +1448,12 @@ print('''+repr('NATIVE_DENIALS_VERIFIED '+marker)+''')
             manifest={str(p.relative_to(audit)):sha(p) for p in audit.rglob('*') if p.is_file()}
             (audit/'manifest.json').write_text(json.dumps(manifest,sort_keys=True,indent=2))
             self.audit(change)
-            from openspec import validate, merged_text, parse_delta
-            if validate(change):
-                raise ValueError('OpenSpec validation failed')
-            updates={}
+            updates = {}
             for delta in source.glob('specs/*/spec.md'):
-                target=self.root/'openspec/specs'/delta.parent.name/'spec.md'
-                ops,_=parse_delta(delta);updates[target]=merged_text(target,ops,delta.parent.name)[0]
+                capability = delta.parent.name
+                target = openspec.SPECS / capability / 'spec.md'
+                ops, _ = openspec.parse_delta(delta)
+                updates[target] = openspec.merged_text(target, ops, capability)[0]
             for target,text in updates.items():
                 target.parent.mkdir(parents=True,exist_ok=True);target.write_text(text)
             for relative,text in converted.items():
