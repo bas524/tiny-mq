@@ -10,8 +10,8 @@
 consumer до разрушения соединения. Вектор подготовленных отправок сохраняет
 выделенную ёмкость после очистки. Источники: `Session.cpp:39–65`,
 `TransactionBuffer.cpp:18–24`. Закрытие сессии закреплено как часть
-[семантики REQ-72-2](../../specs/connection/spec.md#requirement-синхронное-получение-и-lifecycle)
-в `f0509cd`. [REQ-72-3/4/6](../../specs/jakarta-session-delivery/spec.md)
+[семантики REQ-72-2](../../../specs/connection/spec.md#requirement-синхронное-получение-и-lifecycle)
+в `f0509cd`. [REQ-72-3/4/6](../../../specs/jakarta-session-delivery/spec.md)
 задают унаследованные барьеры listener и completion и исход локальной
 транзакции. В обсуждении M-18 от 15.12.2026 Owner согласовал
 узкую область release после анализа повторного close из деструктора
@@ -31,7 +31,7 @@ close или проброса его первой ошибки. Если Connect
 
 Сохраняются `vector<unique_ptr<Session>>`, фактические гарантии
 после close, первая ошибка, закрытие listeners/completion, разрешение
-claims и транзакций, правила ClientID и границы wire handle. Модель потоков закреплена [ADR-0005](../../../arch/0005-session-threading-model.md).
+claims и транзакций, правила ClientID и границы wire handle. Модель потоков закреплена [ADR-0005](../../../../arch/0005-session-threading-model.md).
 Сохраняются действующие разрешённые конкурентные вызовы и барьеры.
 Освобождение относится к владению ресурсами закрытой сессии.
 

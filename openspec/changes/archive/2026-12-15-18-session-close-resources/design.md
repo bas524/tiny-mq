@@ -10,7 +10,7 @@ join listener/completion и ожидания выхода принятого б�
 receive при закрытии consumer. На эти барьеры ссылаются
 `DeliveryContractTest.ListenerModeMatrix`, `AsyncSendBarriers` и
 `ReceiveLifecycle`. Внешние одновременные вызовы операций одной
-Session и её объектов за пределами действующей [ADR-0005](../../../arch/0005-session-threading-model.md)
+Session и её объектов за пределами действующей [ADR-0005](../../../../arch/0005-session-threading-model.md)
 остаются вне поддерживаемой модели. Внешние
 `shared_ptr` сохраняют закрытые объекты с прежним поведением.
 На ветви освобождения после очистки подготовленных отправок
