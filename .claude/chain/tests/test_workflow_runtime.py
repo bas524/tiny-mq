@@ -13,14 +13,16 @@ from pathlib import Path
 from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_workflow_contract import WorkflowFixture
+from test_workflow_model_identity import install_fixture_identity, observed_fixture
 
 
 class ObservedEvidenceTest(unittest.TestCase):
     def run_observed_critic(self, case, recover, *, remove_after_resume=False):
-        from workflow_runtime import Runtime, sha
+        from workflow_runtime import Runtime
 
         fixture = WorkflowFixture()
         self.addCleanup(fixture.close)
+        install_fixture_identity(fixture)
         role = fixture.root / '.claude/agents/spec-critic.md'
         role.parent.mkdir()
         role.write_text('Fixture critic\n')
@@ -53,21 +55,14 @@ class ObservedEvidenceTest(unittest.TestCase):
             'file-link': ['file-link'],
             'dir-link': ['dir-link/report.log'],
         }
-        claim = {'technical_verdict': 'passed', 'questions': []}
+        claim = {'technical_verdict': 'passed', 'questions': [],
+                 'provenance': {'model':'deepseek-v4-pro'}}
         if case != 'omitted':
             claim['evidence'] = options[case]
 
         def observe(change, actor, execution, command, env, prompt, raw, last, stderr):
-            raw.write_text('{"type":"thread.started"}\n{"type":"turn.completed"}\n')
-            last.write_text(json.dumps(claim))
-            observed = {'execution': execution, 'subject': runtime._subject(), 'argv': command,
-                        'provider': 'deepseek', 'exit_code': 0, 'raw_log': str(raw),
-                        'log_sha256': sha(raw), 'binary_sha256': sha(command[0]),
-                        'last': str(last), 'last_sha256': sha(last)}
+            observed = observed_fixture(runtime, change, actor, execution, command, prompt, raw, last, stderr, claim)
             if recover:
-                receipt = runtime._dir(change) / 'observations' / (execution + '.json')
-                receipt.parent.mkdir(exist_ok=True)
-                receipt.write_text(json.dumps(observed))
                 raise InterruptedError('fixture lost coordinator after observation')
             return observed
 
@@ -115,6 +110,7 @@ class WorkflowRuntimeTest(unittest.TestCase):
     def setUp(self):
         module = importlib.import_module('workflow_runtime')
         self.f = WorkflowFixture(); self.addCleanup(self.f.close)
+        install_fixture_identity(self.f)
         self.calls = []; self.source = {'provenance': 'user', 'role': 'user', 'text': 'Принимаю указанную редакцию', 'message_id': 'human-1', 'thread_id': 'human-thread'}
         self.runtime = module.Runtime(self.f.root, executor=self.execute, source_reader=lambda ref: self.source,
             check_runner=lambda argv, **kw: subprocess.run(argv, capture_output=True, text=True, **kw))
@@ -122,7 +118,8 @@ class WorkflowRuntimeTest(unittest.TestCase):
 
     def execute(self, stage, request):
         self.calls.append(stage)
-        return {'technical_verdict': 'passed', 'summary': 'synthetic fixture', 'questions': []}
+        return {'technical_verdict': 'passed', 'summary': 'synthetic fixture', 'questions': [],
+                'provenance': {'model':request['policy']['model']}}
 
     def approve_pending(self):
         pending = self.runtime.status(self.change)['pending_decision']
@@ -181,6 +178,7 @@ class WorkflowRuntimeTest(unittest.TestCase):
 
         runtime, source = self.cpp_fixture()
         state = self.runtime._read(self.change)
+        state['model_bindings'], state['model_identity_hash'] = runtime._model_preflight()
         state.update(profile='cpp', registry_hash=sha(runtime.registry_path),
                      stage='nfr', pending_decision=None, state='ready')
         state['targets'] = [str(source)]
@@ -208,6 +206,7 @@ class WorkflowRuntimeTest(unittest.TestCase):
         runtime.git('commit', '-m', 'Install test profile')
         runtime = Runtime(self.f.root, profile='cpp', executor=self.execute)
         state = self.runtime._read(self.change)
+        state['model_bindings'], state['model_identity_hash'] = runtime._model_preflight()
         state.update(profile='cpp', registry_hash=sha(runtime.registry_path),
                      base=runtime.git('rev-parse', 'HEAD').strip(),
                      stage='nfr', pending_decision=None, state='waiting', wait_reason='environment',
@@ -270,7 +269,8 @@ class WorkflowRuntimeTest(unittest.TestCase):
         def executor(stage, request):
             if stage == 'nfr':
                 return self.execute(stage, request)
-            return {'technical_verdict': 'unobserved', 'wait_reason': 'environment'}
+            return {'technical_verdict': 'unobserved', 'wait_reason': 'environment',
+                    'provenance': {'model':request['policy']['model']}}
 
         runtime.executor = executor
         with (patch('workflow_cpp.toolchain_identity', return_value={'test_only': True}),
@@ -318,6 +318,7 @@ class WorkflowRuntimeTest(unittest.TestCase):
                 self.assertEqual(receipt['technical_verdict'], 'rejected')
                 runtime.executor = lambda stage, request: {
                     'technical_verdict': 'passed', 'performance_verdict': 'passed', 'wait_reason': 'environment',
+                    'provenance': {'model':request['policy']['model']},
                 }
                 result = runtime.next(self.change)
                 self.assertEqual(result['gate_results']['nfr']['technical_verdict'], 'rejected')
@@ -369,7 +370,8 @@ class WorkflowRuntimeTest(unittest.TestCase):
         def blocked(stage, request):
             self.calls.append(stage); entered.set()
             if not release.wait(10): raise RuntimeError('Fixture barrier timeout')
-            return {'technical_verdict': 'passed', 'summary': 'fixture', 'questions': []}
+            return {'technical_verdict': 'passed', 'summary': 'fixture', 'questions': [],
+                    'provenance': {'model':request['policy']['model']}}
         self.runtime.executor = blocked
         def first():
             try: self.runtime.next(self.change)
@@ -483,6 +485,9 @@ class WorkflowRuntimeTest(unittest.TestCase):
         command = [str(client), *_FROZEN_HOST['claude_arguments']('claude-opus-5-5')]
 
         def observe(run, argv):
+            state['checkpoint'] = {'subject': self.runtime._subject(), 'execution':run,
+                                   'actor':'critic', 'stage':'critic'}
+            self.runtime._save(self.change, state)
             return self.runtime._run_observed(
                 self.change, 'critic', run, argv, self.runtime._tool_env(state, 'critic'),
                 'synthetic input', observer / (run + '.jsonl'), observer / (run + '-last.json'),
@@ -519,6 +524,9 @@ class WorkflowRuntimeTest(unittest.TestCase):
              'stop_reason': 'end_turn', 'modelUsage': {model: {}}, 'usage': {}, 'result': 'ok'},
         ]
         self.assertEqual(parse(events, model)['result'], 'ok')
+        incomplete = copy.deepcopy(events)
+        del incomplete[-1]['modelUsage']
+        self.assertEqual(parse(incomplete, model)['result'], 'ok')
         for index, field, value in ((0, 'model', 'claude-sonnet-5-5'), (0, 'tools', ['Bash']),
                                     (0, 'mcp_servers', ['remote']), (2, 'is_error', True),
                                     (2, 'stop_reason', 'max_tokens'),
@@ -530,6 +538,22 @@ class WorkflowRuntimeTest(unittest.TestCase):
         events[1]['message']['content'].append({'type': 'tool_use'})
         with self.assertRaisesRegex(ValueError, 'unexpected Claude Code tool use'):
             parse(events, model)
+
+    def test_claude_typed_partial_stream_does_not_hide_a_conflict(self):
+        from workflow_runtime import _FROZEN_HOST
+
+        conflicts = _FROZEN_HOST['claude_model_conflict']
+        aliases = self.runtime._read(self.change)['model_aliases']
+        model = 'claude-opus-5-5'
+        path = self.f.root/'handoffs'/'frozen-claude-fixture.jsonl'
+        normal = {'type':'assistant','message':{
+            'model':model,'content':[{'type':'text','text':'{"model":"different", "status":"conflict"}'}],
+        }}
+        path.write_text(json.dumps(normal)+'\n{"type":')
+        self.assertFalse(conflicts(path,model,aliases))
+        with path.open('a') as stream:
+            stream.write('\n'+json.dumps({'type':'result','modelUsage':{model:{},'claude-sonnet-5-5':{}}})+'\n')
+        self.assertTrue(conflicts(path,model,aliases))
 
     def test_provider_smokes_cover_all_pinned_providers(self):
         from workflow_runtime import digest, sha
@@ -663,6 +687,7 @@ class WorkflowRuntimeTest(unittest.TestCase):
             with self.subTest(target=name):
                 f=WorkflowFixture()
                 try:
+                    install_fixture_identity(f)
                     path=f.root/name;path.parent.mkdir(parents=True,exist_ok=True)
                     path.write_text('Trusted control input\n')
                     f.git('add','.');f.git('commit','-qm','pin canonical role input')
@@ -677,8 +702,10 @@ class WorkflowRuntimeTest(unittest.TestCase):
         def contradictory(stage,request):
             self.calls.append(stage)
             if stage=='reviewer':
-                return {'technical_verdict':'passed','status':'approved','performance_verdict':'rejected'}
-            return {'technical_verdict':'passed','questions':[]}
+                return {'technical_verdict':'passed','status':'approved','performance_verdict':'rejected',
+                        'provenance': {'model':request['policy']['model']}}
+            return {'technical_verdict':'passed','questions':[],
+                    'provenance': {'model':request['policy']['model']}}
         self.runtime.executor=contradictory
         self.approve_pending();self.runtime.next(self.change)
         self.approve_pending();state=self.runtime.next(self.change)
@@ -745,6 +772,7 @@ class WorkflowRuntimeTest(unittest.TestCase):
                 product.write_text('synthetic\n')
                 registry = fixture.root / '.claude/chain/workflow-checks.json'
                 registry.write_bytes((root / '.claude/chain/workflow-checks.json').read_bytes())
+                install_fixture_identity(fixture)
                 fixture.git('add', '.')
                 fixture.git('commit', '-qm', 'Pin fixture with the active profiles')
                 harness = module.Runtime(fixture.root)

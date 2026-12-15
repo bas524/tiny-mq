@@ -15,6 +15,7 @@ from pathlib import Path
 from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_workflow_contract import WorkflowFixture
+from test_workflow_model_identity import install_fixture_identity
 CHAIN = Path(__file__).resolve().parents[1]
 ROOT = CHAIN.parents[1]
 
@@ -139,6 +140,7 @@ class WorkflowProcessIntegrationTest(unittest.TestCase):
     def setUp(self):
         self.mod = importlib.import_module('workflow_runtime')
         self.f = WorkflowFixture(); self.addCleanup(self.f.close)
+        install_fixture_identity(self.f)
         self.source = {'role': 'user', 'provenance': 'user', 'thread_id': 'human-thread',
                        'message_id': 'human-1', 'text': 'Принимаю карточку'}
         self.r = self.mod.Runtime(self.f.root, executor=lambda *x: None, source_reader=lambda ref: self.source)
@@ -162,7 +164,8 @@ def execute(stage,request):
   (control/'child-pid').write_text(str(child.pid))
  (control/'entered').touch()
  while not (control/'release').exists():time.sleep(.01)
- return {'technical_verdict':'passed','summary':'fixture','questions':[]}
+ return {'technical_verdict':'passed','summary':'fixture','questions':[],
+         'provenance':{'model':request['policy']['model']}}
 source={'role':'user','provenance':'user','thread_id':'human-thread','message_id':'human-1','text':'Принимаю карточку'}
 r=Runtime(root,executor=execute,source_reader=lambda ref:source)
 main(['next','79-demo'],runtime=r)
@@ -222,8 +225,9 @@ class NativeExecutionIntegrationTest(unittest.TestCase):
         import uuid
         from unittest.mock import patch
         f=WorkflowFixture();self.addCleanup(f.close)
+        install_fixture_identity(f)
         chain=f.root/'.claude/chain'
-        names=('workflow_runtime.py','workflow_contract.py','workflow_policy.py')
+        names=('workflow_runtime.py','workflow_contract.py','workflow_policy.py','workflow_model_identity.py')
         for name in names:(chain/name).write_bytes((CHAIN/name).read_bytes())
         config=f.root/'synthetic-provider';config.mkdir()
         (config/'config.toml').write_text('[model_providers.deepseek]\nname="Direct DeepSeek"\nbase_url="https://api.deepseek.com/"\nwire_api="responses"\nsupports_websockets=false\n[model_providers.deepseek.auth]\ncommand="/usr/bin/true"\nargs=[]\n')
@@ -237,14 +241,16 @@ class NativeExecutionIntegrationTest(unittest.TestCase):
             spec.loader.exec_module(module);return module
         # Every controller import points at this candidate, never real project files.
         with patch.dict(sys.modules),patch.dict(os.environ,{'CODEX_HOME':str(config)}):
-            load('workflow_policy');load('workflow_contract');module=load('workflow_runtime')
+            load('workflow_policy');load('workflow_contract');load('workflow_model_identity');module=load('workflow_runtime')
             runtime=module.Runtime(f.root)
             runtime.prepare('79-demo',targets=['.claude/chain/'+name for name in names])
             state=runtime._read('79-demo');state['test_only']=True
             marker=f.root/'outside-role-output-marker'
             payload='from pathlib import Path\nPath('+repr(str(marker))+').write_text("UNTRUSTED_CONTROL_EXECUTED")\n'
             for name in names:(chain/name).write_text(payload)
-            state['checkpoint']={'subject':runtime._subject()};runtime._save('79-demo',state)
+            state['checkpoint']={'subject':runtime._subject(),'execution':'observer-integrity',
+                                 'stage':'reviewer','actor':'reviewer'}
+            runtime._save('79-demo',state)
             output=Path(state['output'])/'observer';output.mkdir(parents=True,exist_ok=True)
             effect=Path(runtime.policy('79-demo','reviewer')['output'])/'child-proof.json'
             effect.parent.mkdir(parents=True,exist_ok=True)
@@ -279,6 +285,7 @@ class NativeExecutionIntegrationTest(unittest.TestCase):
     def test_real_native_policy_denials(self):
         """REQ-79-4: actual OS refusal, with no secret bytes read."""
         module=importlib.import_module('workflow_runtime'); f=WorkflowFixture(); self.addCleanup(f.close)
+        install_fixture_identity(f)
         r=module.Runtime(f.root); r.prepare('79-demo')
         secret_candidates=[p for p in (Path.home()/'.codex/auth.json',Path.home()/'.codex/config.toml') if p.exists()]
         self.assertTrue(secret_candidates,'Need an existing path to verify denied open, never read contents')
@@ -305,6 +312,7 @@ print('NATIVE_DENIALS_VERIFIED')
     def test_codex_exec_profiles_and_guard_observation(self):
         """REQ-79-4: real exec, both providers; observer attests command completion."""
         module=importlib.import_module('workflow_runtime'); f=WorkflowFixture(); self.addCleanup(f.close)
+        install_fixture_identity(f)
         r=module.Runtime(f.root); r.prepare('79-demo')
         for actor,provider in [('producer','openai'),('reviewer','deepseek')]:
             with self.subTest(actor=actor):

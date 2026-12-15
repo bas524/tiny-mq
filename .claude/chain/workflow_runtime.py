@@ -17,6 +17,7 @@ import time
 import uuid
 from pathlib import Path
 from workflow_contract import _no_links, _safe_path, load_contract, digest, validate_links, rebase_archive_links
+from workflow_model_identity import bind_models, execution_identity, unique_object, validate_role_claim
 from workflow_policy import resolve_codex_source, valid_source, evaluate_gate
 
 ROLES = ('critic','producer','reviewer','conformance','nfr','security','docwriter','explainer')
@@ -59,11 +60,12 @@ def claude_result(events, model):
         raise ValueError('missing unique Claude Code initialization or completion')
     start, result=starts[0], results[0]
     session=start.get('session_id')
+    model_usage=result.get('modelUsage',{})
     if (not isinstance(session,str) or not re.fullmatch(r'[0-9a-f-]{36}',session)
             or start.get('model')!=model or start.get('tools')!=[] or start.get('mcp_servers')!=[]
             or result.get('session_id')!=session or result.get('is_error') is not False
             or result.get('subtype')!='success' or result.get('stop_reason')!='end_turn'
-            or set(result.get('modelUsage',{}))!={model}):
+            or not isinstance(model_usage,dict) or set(model_usage)-{model}):
         raise ValueError('Claude Code model, tools or completion mismatch')
     if any(event.get('type') not in ('system','assistant','result','rate_limit_event') for event in events):
         raise ValueError('unexpected Claude Code interaction in tool-free session')
@@ -78,6 +80,30 @@ def claude_result(events, model):
     if not isinstance(result.get('result'),str) or not result['result'].strip():
         raise ValueError('empty Claude Code result')
     return result
+
+
+def claude_model_conflict(path, model, aliases):
+    """Claude Code's typed metadata can disprove the pin, but does not prove coverage."""
+    expected=aliases[model]['id']
+    with Path(path).open() as stream:
+        for line in stream:
+            try:
+                event=json.loads(line)
+            except ValueError:
+                # An interrupted client may leave an incomplete last record.
+                continue
+            if not isinstance(event,dict):continue
+            labels=[]
+            if event.get('type')=='system' and event.get('subtype')=='init':
+                labels.append(event.get('model'))
+            elif event.get('type')=='assistant' and isinstance(event.get('message'),dict):
+                labels.append(event['message'].get('model'))
+            elif event.get('type')=='result' and isinstance(event.get('modelUsage'),dict):
+                labels.extend(event['modelUsage'])
+            if any(isinstance(label,str) and label and aliases.get(label,{}).get('id')!=expected
+                   for label in labels):
+                return True
+    return False
 
 
 def private_file(path, text, mode=0o600):
@@ -257,11 +283,14 @@ def validate_plan(plan_path, snapshot_path=None):
     execution=plan['execution']
     if not isinstance(execution,str) or not re.fullmatch('[A-Za-z0-9_-]{1,128}',execution):
         raise ValueError('invalid observer execution id')
+    checkpoint=state['checkpoint']
     if (plan_path.name!=execution+'-plan.json' or Path(plan['outcome'])!=control/'observations'/(execution+'.json')
             or plan['cwd']!=frozen['root'] or plan['control']!=str(control)
             or plan['snapshot_sha256']!=frozen['sha256']
-            or plan['subject']!=state['checkpoint']['subject']
-            or state['checkpoint'].get('execution',execution)!=execution):
+            or plan['subject']!=checkpoint['subject'] or checkpoint['execution']!=execution
+            or plan['actor']!=checkpoint['actor']
+            or plan.get('request_hash')!=checkpoint['request_hash']
+            or plan['request_hash']!=digest({key:value for key,value in plan.items() if key!='request_hash'})):
         raise ValueError('observer plan/checkpoint binding mismatch')
     actor=plan['actor'];model=state['models'][actor]
     provider,profile,_=provider_binding(model)
@@ -288,11 +317,11 @@ def validate_plan(plan_path, snapshot_path=None):
     timeout=plan.get('timeout',600)
     if not isinstance(timeout,(int,float)) or isinstance(timeout,bool) or not 0<timeout<=1800:
         raise ValueError('invalid bounded observer timeout')
-    return plan,control,frozen,policy
+    return plan,control,frozen,policy,state['model_aliases']
 
 
 def observe(plan_path, snapshot_path=None):
-    plan,control,frozen,policy=validate_plan(plan_path,snapshot_path)
+    plan,control,frozen,policy,aliases=validate_plan(plan_path,snapshot_path)
     record={key:value for key,value in plan.items() if key!='prompt'}
     record.update(exit_code=None,completed_at=None)
     try:
@@ -313,6 +342,9 @@ def observe(plan_path, snapshot_path=None):
     except Exception as error:
         record['infrastructure_error']=type(error).__name__
     try:
+        if (policy['provider']=='vk' and Path(plan['raw_log']).is_file()
+                and claude_model_conflict(plan['raw_log'],policy['model'],aliases)):
+            record['model_observation']={'status':'conflict'}
         record['after_subject']=subject(plan['cwd'],frozen['git_binary'],frozen['git_sha256'])
     except Exception as error:
         record['infrastructure_error']=type(error).__name__
@@ -349,7 +381,10 @@ class Runtime:
         self.source_reader = source_reader or resolve_codex_source
         self.check_runner = check_runner
         self.config = {}
-        for line in (self.root / '.claude/chain/chain.env').read_text().splitlines():
+        self.config_path = self.root / '.claude/chain/chain.env'
+        config_bytes = self.config_path.read_bytes()
+        self.config_hash = hashlib.sha256(config_bytes).hexdigest()
+        for line in config_bytes.decode('utf-8').splitlines():
             if re.match(r'^[A-Z_]+=',line):
                 key, value = line.split('=',1)
                 parts = shlex.split(value, comments=True)
@@ -360,7 +395,7 @@ class Runtime:
         self.common = (self.root / common).resolve() if not common.is_absolute() else common.resolve()
         self.control = self.common / 'aef' / hashlib.sha256(str(self.root).encode()).hexdigest()[:24]
         self.registry_path = self.root / '.claude/chain/workflow-checks.json'
-        self.registry = json.loads(self.registry_path.read_text())
+        self.registry = json.loads(self.registry_path.read_text(), object_pairs_hook=unique_object)
         if self.registry.get('version') != 1:
             raise ValueError('unsupported check registry')
         if profile is None and change is not None:
@@ -436,6 +471,95 @@ class Runtime:
     def _event(self, state, kind, event, **data):
         state['events'].append({'time':now(),'kind':kind,'event':event,**data})
 
+    def _model_preflight(self, state=None):
+        if sha(self.config_path)!=self.config_hash:
+            raise ValueError('chain.env changed after Runtime load; recheck model_identity')
+        models = {role:self.config.get('MODEL_'+role.upper()) for role in ROLES}
+        policy = self.registry.get('model_identity')
+        active = [role for role in ROLES
+                  if role not in ('nfr', 'conformance', 'security') or role in self.profile['gates']]
+        bindings = bind_models(policy, models, active)
+        identity_hash = digest({'policy':policy, 'bindings':bindings, 'chain_env_sha256':self.config_hash})
+        if state is not None:
+            if (state.get('model_identity_hash')!=identity_hash or state.get('model_bindings')!=bindings
+                    or state.get('model_aliases')!=policy['bindings']):
+                raise ValueError('model_identity installation is not pinned; prepare a fresh checkpoint')
+        return bindings, identity_hash
+
+    def model_check(self):
+        bindings, identity_hash = self._model_preflight()
+        return {'profile':self.profile_name, 'bindings':bindings, 'model_identity_hash':identity_hash}
+
+    def _model_outcome(self, state):
+        """Read the protected observer outcome, never a role's submitted claim."""
+        change = state['change']
+        checkpoint = state.get('checkpoint') or {}
+        execution, request_hash = checkpoint.get('execution'), checkpoint.get('request_hash')
+        if not execution or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', execution) or not request_hash:
+            raise ValueError('missing pinned model request')
+        frozen = self._observer_snapshot(change, state)
+        control = self._dir(change)
+        path = control/'observations'/(execution+'.json')
+        if not path.exists():
+            raise InterruptedError('model request has no trusted exit observation')
+        read_control = _FROZEN_HOST['regular_control_file']
+        observed = json.loads(read_control(_no_links(path)).read_text())
+        plan = json.loads(read_control(_no_links(path.with_name(execution+'-plan.json'))).read_text())
+        expected = {'request_hash':request_hash, 'execution':execution, 'subject':checkpoint['subject'],
+                    'actor':checkpoint['actor'], 'snapshot_sha256':frozen['sha256'], 'change':change,
+                    'control':str(control), 'cwd':str(self.root), 'outcome':str(path)}
+        policy = self.policy(change, checkpoint['actor'])
+        expected_policy = {key:policy[key] for key in ('provider','profile','model')}
+        if (request_hash != digest({key:value for key,value in plan.items() if key!='request_hash'})
+                or any(plan.get(key)!=value or observed.get(key)!=value for key,value in expected.items())
+                or plan['policy']!=expected_policy or plan['provider']!=policy['provider']
+                or any(observed.get(key)!=plan.get(key) for key in
+                       ('raw_log', 'last', 'stderr', 'provider', 'policy', 'binary_sha256'))
+                or not observed.get('argv') or observed['argv'][0] != plan['argv'][0]
+                or sha(Path(plan['argv'][0]).resolve()) != plan['binary_sha256']
+                or not observed.get('completed_at')):
+            raise ValueError('protected model outcome request/subject/snapshot mismatch')
+        return observed
+
+    def _record_model_identity(self, state, attempt, observed):
+        role = attempt.get('actor', attempt['stage'])
+        attempt.update(execution_identity(state['model_bindings'][role], observed))
+        if observed:
+            attempt['request_hash'] = observed['request_hash']
+            attempt['observer_snapshot_sha256'] = observed['snapshot_sha256']
+        if attempt['model_identity'] != 'conflict':
+            return False
+        conflict = {'execution':attempt['execution'], 'role':role, 'reason':attempt['model_identity_reason']}
+        state.update(state='blocked', wait_reason='model_identity', technical_verdict='rejected',
+                     pending_decision=None, model_conflict=conflict)
+        state.pop('recovered_result', None)
+        self._event(state, 'substantive', 'model_identity_conflict', **conflict)
+        self._save(state['change'], state)
+        return True
+
+    def _pending_model_conflict(self, state):
+        if state.get('model_conflict'):
+            return True
+        checkpoint = state.get('checkpoint') or {}
+        if not checkpoint.get('request_hash') or not state.get('model_bindings'):
+            return False
+        try:
+            observed = self._model_outcome(state)
+        except (OSError, ValueError, KeyError):
+            return False
+        role = checkpoint['actor']
+        if execution_identity(state['model_bindings'][role], observed)['model_identity'] != 'conflict':
+            return False
+        attempt = next((item for item in reversed(state['attempts'])
+                        if item.get('execution') == checkpoint['execution']),None)
+        if attempt is None:
+            raise ValueError('protected model outcome has no matching attempt')
+        return self._record_model_identity(state, attempt, observed)
+
+    def _require_no_model_conflict(self, state):
+        if self._pending_model_conflict(state):
+            raise ValueError('model_identity conflict blocks this checkpoint')
+
     def _safe_target(self, value):
         path = Path(value)
         if path.is_absolute() or '..' in path.parts or not path.parts:
@@ -468,6 +592,7 @@ class Runtime:
         raise ValueError('target outside checked profile scope: '+value)
 
     def prepare(self, change, targets=None):
+        bindings, identity_hash = self._model_preflight()
         contract = load_contract(self._proposal(change))
         if targets is None:
             scope = re.search(r'## Scope\s*```json\s*(.*?)```',(self._proposal(change).parent/'tasks.md').read_text(),re.S)
@@ -484,6 +609,7 @@ class Runtime:
                 state = self._read(change)
                 if state['contract_hash'] != contract['contract_hash'] or state['targets'] != safe_targets:
                     raise ValueError('prepare would replace pinned checkpoint')
+                self._model_preflight(state)
                 self._observer_snapshot(change,state)
                 return self._public(state)
             # Real repositories must have a clean Git base. Fixture injection is never admission.
@@ -496,6 +622,8 @@ class Runtime:
                      'requirement_ids':[r['id'] for r in contract['requirements']], 'targets':safe_targets,
                      'base':self.git('rev-parse','HEAD').strip(), 'registry_hash':sha(self.registry_path),
                      'models':{r:self.config.get('MODEL_'+r.upper()) for r in ROLES},
+                     'model_bindings':bindings, 'model_aliases':self.registry['model_identity']['bindings'],
+                     'model_identity_hash':identity_hash,
                      'attempts':[], 'events':[], 'decisions':[], 'receipts':[], 'probes':[],
                      'dispatches':0,'rounds':1,'stage':'critic','checkpoint':None,'wait_reason':'owner',
                      'pending_decision':None,'acceptance_verified':False,'transition_kinds':['substantive','infrastructure','mechanical'],
@@ -507,8 +635,40 @@ class Runtime:
             self._save(change,state)
             return self._public(state)
 
+    def _model_pair(self, state):
+        if state.get('model_conflict'):
+            return None
+        selected = {}
+        review_receipt = state.get('gate_results',{}).get('reviewer',{}).get('receipt_hash')
+        for role in ('producer', 'reviewer'):
+            gate = state.get('gate_results', {}).get(role, {})
+            if gate.get('technical_verdict') != 'passed' or gate.get('transition') != 'allowed':
+                return None
+            attempt = next((item for item in reversed(state['attempts'])
+                            if item.get('execution')==gate.get('execution') and item.get('stage')==role), None)
+            if not attempt or attempt.get('model_identity') not in ('declared', 'observed'):
+                return None
+            selected[role] = attempt
+        subject = self._subject()
+        producer, reviewer = selected['producer'], selected['reviewer']
+        if (producer.get('after_subject') != subject or reviewer.get('before_subject') != subject
+                or reviewer.get('after_subject') != subject
+                or reviewer.get('producer_execution') != producer['execution']):
+            return None
+        receipt = next((item for item in state['receipts'] if item.get('receipt_hash')==review_receipt
+                        and item.get('actor')=='reviewer' and item.get('technical_verdict')=='passed'),None)
+        if not receipt or not self.receipt_current(state['change'],receipt):
+            return None
+        pair = {role:{key:attempt[key] for key in ('model', 'id', 'family', 'model_identity')}
+                for role,attempt in selected.items()}
+        pair['model_identity'] = ('observed' if all(item['model_identity']=='observed'
+                                                    for item in pair.values()) else 'declared')
+        return pair
+
     def _public(self, state):
-        result={k:v for k,v in state.items() if k not in ('decisions',)}
+        result={k:v for k,v in state.items()
+                if k not in ('decisions', 'model_pair', 'model_bindings', 'model_aliases', 'recovered_result',
+                             'previous_model_cycles')}
         location=str(self._audit_directory(state['change']))
         if state.get('audit_location')!=location:
             result['previous_audit_location']=state.get('audit_location')
@@ -518,11 +678,18 @@ class Runtime:
         result['technical_verdict']=state.get('technical_verdict','unobserved')
         result['transition']='owner_required' if state.get('pending_decision') else 'allowed' if state['state'] in ('ready','archive_ready','complete') else 'blocked'
         result['gate_results']=state.get('gate_results',{})
+        pair = self._model_pair(state)
+        if pair:
+            result['model_pair'] = pair
         return result
 
     def status(self, change):
         with self._lock(change,blocking=False) as acquired:
             state = self._read(change)
+            if not state.get('model_identity_hash'):
+                return self._public(state)
+            if acquired and self._pending_model_conflict(state):
+                return self._public(state)
             if state['state'] == 'running' and acquired:
                 state['state'] = 'interrupted'
                 self._event(state,'infrastructure','observer_lost')
@@ -538,12 +705,13 @@ class Runtime:
             raise ValueError('pinned contract/check policy changed')
         if state['models'] != {r:self.config.get('MODEL_'+r.upper()) for r in ROLES}:
             raise ValueError('pinned model policy changed')
+        self._model_preflight(state)
 
     def record_decision(self, change, decision):
         with self._lock(change,blocking=False) as acquired:
             if not acquired:
                 raise ValueError('active execution cannot register decisions')
-            state = self._read(change); self._fresh(state)
+            state = self._read(change); self._require_no_model_conflict(state); self._fresh(state)
             if state['state'] in ('running','interrupted'):
                 raise ValueError('execution requires reconciliation')
             pending = state.get('pending_decision')
@@ -619,7 +787,7 @@ class Runtime:
         """Trusted coordinator proposes a narrow card; never accepts model-made waivers."""
         with self._lock(change,blocking=False) as acquired:
             if not acquired:raise ValueError('active execution')
-            state=self._read(change);self._fresh(state)
+            state=self._read(change);self._require_no_model_conflict(state);self._fresh(state)
             receipt=next((r for r in reversed(state['receipts']) if r['receipt_hash']==binding.get('receipt_hash')),None)
             if (not receipt or receipt['actor']!='nfr' or receipt['technical_verdict']!='rejected'
                     or not self.receipt_current(change,receipt) or receipt['test_only']
@@ -640,7 +808,8 @@ class Runtime:
         if reason not in ('owner','rate_limited','no_progress','budget_limit','environment'):
             raise ValueError('unknown wait reason')
         with self._lock(change):
-            state=self._read(change); state.update(state='waiting',wait_reason=reason)
+            state=self._read(change); self._require_no_model_conflict(state)
+            state.update(state='waiting',wait_reason=reason)
             state['checkpoint']=state.get('checkpoint') or {'subject':self._subject(),'reason':reason,'time':now()}
             self._event(state,'mechanical','wait',reason=reason); self._save(change,state)
             return self._public(state)
@@ -651,13 +820,12 @@ class Runtime:
         with self._lock(change,blocking=False) as acquired:
             if not acquired:
                 raise ValueError('observer still owns execution lock')
-            state=self._read(change); self._fresh(state)
+            state=self._read(change); self._require_no_model_conflict(state); self._fresh(state)
             checkpoint=state.get('checkpoint')
             if checkpoint and checkpoint['subject'] != self._subject():
-                recovered_path=self._dir(change)/'observations'/(str(checkpoint.get('execution'))+'.json')
-                if checkpoint.get('stage')!='producer' or not recovered_path.is_file():
+                if checkpoint.get('stage')!='producer':
                     raise ValueError('checkpoint inputs changed')
-                after=json.loads(recovered_path.read_text())
+                after=self._model_outcome(state)
                 if after.get('after_subject')!=self._subject():raise ValueError('completed producer output changed')
                 self._check_source_scope(state)
             if state['state'] in ('interrupted','running'):
@@ -665,12 +833,11 @@ class Runtime:
                 execution=checkpoint.get('execution') if checkpoint else None
                 if not execution or not re.fullmatch(r'[a-f0-9]{32}',execution):
                     raise ValueError('missing execution identity')
-                observation=self._dir(change)/'observations'/(execution+'.json')
-                if not observation.is_file():
-                    raise ValueError('orphan execution needs trusted exit observation; PID alone insufficient')
-                observed=json.loads(observation.read_text())
-                if observed.get('execution')!=execution or observed.get('subject')!=checkpoint['subject']:
-                    raise ValueError('exit observer binding mismatch')
+                observed=self._model_outcome(state)
+                if observed.get('exit_code') is None:
+                    raise InterruptedError('native model exit is still unresolved')
+                if observed.get('after_subject') != self._subject():
+                    raise ValueError('protected model outcome no longer matches output subject')
                 if checkpoint.get('stage')=='provider_probe':
                     # A completed QA child is not a Critic/Producer result. Record
                     # reconciliation without manufacturing its guard receipt.
@@ -684,7 +851,10 @@ class Runtime:
                     self._save(change,state)
                     return self._public(state)
                 output = Path(self.policy(change, checkpoint['stage'])['output'])
-                state['recovered_result'] = self._observed_result(observed, output)
+                result = self._observed_result(observed, output)
+                if not result.get('wait_reason'):
+                    result = validate_role_claim(result, state['models'][checkpoint['stage']])
+                state['recovered_result'] = result
                 self._event(state,'infrastructure','execution_reconciled',execution=execution,reason=reason)
             if state.get('wait_reason') == 'budget_limit' and (state['dispatches']>=12 or state['rounds']>5):
                 raise ValueError('budget checkpoint cannot be reset by resume')
@@ -692,7 +862,7 @@ class Runtime:
             self._event(state,'mechanical','resumed',reason=reason); self._save(change,state)
             return self._public(state)
 
-    def next(self, change):
+    def next(self, change, targets=None):
         with self._lock(change,blocking=False) as acquired:
             if not acquired:
                 observed=self._public(self._read(change))
@@ -700,6 +870,11 @@ class Runtime:
                     observed.update(state='running',phase='coordinator_preparing')
                 return observed
             state=self._read(change)
+            if targets is not None:
+                return self._restart_model_cycle(change, state, targets)
+            if self._pending_model_conflict(state):
+                return self._public(state)
+            self._model_preflight(state)
             if state['state']=='running':
                 state['state']='interrupted'; self._event(state,'infrastructure','observer_lost'); self._save(change,state)
             if state['state'] in ('waiting','interrupted','complete') or state.get('pending_decision'):
@@ -721,23 +896,52 @@ class Runtime:
                         }
                         self._event(state, 'infrastructure', 'cpp_measurement_required')
                         break
-                state.update(state='running',checkpoint={'subject':self._subject(),'execution':execution,'stage':stage,'time':now()})
+                if recovered:
+                    self._model_outcome(state)
+                else:
+                    state['checkpoint']={'subject':self._subject(),'execution':execution,'stage':stage,'actor':stage,'time':now()}
+                state['state']='running'
                 if recovered:
                     attempt=next(a for a in state['attempts'] if a.get('execution')==execution)
                 else:
                     attempt={'execution':execution,'stage':stage,'started_at':now(),'cost':None,'cost_unit':'unknown', 'kind':'substantive'}
+                    attempt.update(execution_identity(state['model_bindings'][stage],{}))
                     state['attempts'].append(attempt); state['dispatches']+=1
                 self._save(change,state)
                 request={'change':change,'execution':execution,'policy':self.policy(change,stage),'contract':str(self._proposal(change)), 'output':str(Path(state['output'])/execution)}
                 try:
+                    observed = {}
                     if recovered:
                         self._check_role_evidence(recovered, Path(request['policy']['output']))
                         result=recovered
+                        observed=self._model_outcome(state)
                     else:
                         with self._execution_streams(state,execution):
                             result=self.executor(stage,request)
+                        if self.executor == self._execute:
+                            state['checkpoint']=self._read(change)['checkpoint']
+                            try:
+                                observed=self._model_outcome(state)
+                            except (ValueError,KeyError) as error:
+                                raise InterruptedError('protected model exit cannot be reconciled') from error
+                            if self._record_model_identity(state, attempt, observed):
+                                break
+                            if observed.get('exit_code') is None:
+                                raise InterruptedError('native model exit is still unresolved')
+                            result=self._observed_result(observed, Path(request['policy']['output']))
                     if not isinstance(result,dict):
                         raise ValueError('unobserved execution result')
+                    if not observed or not result.get('wait_reason'):
+                        result=validate_role_claim(result, state['models'][stage])
+                    if self._record_model_identity(state, attempt, observed):
+                        break
+                    current_subject = self._subject()
+                    after_subject = observed.get('after_subject') if observed else current_subject
+                    if after_subject != current_subject:
+                        raise ValueError('protected model outcome no longer matches output subject')
+                    attempt.update(before_subject=state['checkpoint']['subject'], after_subject=after_subject)
+                    if stage=='reviewer':
+                        attempt['producer_execution']=state.get('gate_results',{}).get('producer',{}).get('execution')
                     attempt.update(finished_at=now(),result=result)
                     self._fresh(state)
                     if stage=='producer':self._check_source_scope(state)
@@ -775,6 +979,8 @@ class Runtime:
                             if stage!='critic':
                                 state['stage']='producer';state['findings']=result
                         break
+                    if stage=='producer':
+                        state['gate_results'].pop('reviewer',None)
                     state['checkpoint']=None; state['state']='ready'
                     if stage=='critic':
                         state['stage']='producer';state['pending_decision']=self._pending(state,'architecture');state['state']='waiting'; break
@@ -794,11 +1000,54 @@ class Runtime:
                     self._event(state,'mechanical','stage_completed',stage=stage)
                     self._save(change,state)
                 except InterruptedError as error:
+                    state['checkpoint']=self._read(change)['checkpoint']
+                    if self._pending_model_conflict(state):
+                        break
                     state['state']='interrupted';attempt.update(error=str(error),kind='infrastructure');break
                 except (OSError,ValueError,subprocess.SubprocessError) as error:
+                    state['checkpoint']=self._read(change)['checkpoint']
+                    if self._pending_model_conflict(state):
+                        break
                     state.update(state='waiting',wait_reason='environment');attempt.update(error=str(error),kind='infrastructure');break
             self._save(change,state)
             return self._public(state)
+
+    def _restart_model_cycle(self, change, state, targets):
+        if not self._pending_model_conflict(state):
+            raise ValueError('explicit model restart requires a blocked model identity checkpoint')
+        bindings, identity_hash = self._model_preflight()
+        contract = load_contract(self._proposal(change))
+        if (bindings==state['model_bindings'] and self.registry['model_identity']['bindings']==state['model_aliases']
+                and contract['contract_hash']==state['contract_hash']):
+            raise ValueError('model restart requires a changed contract or model binding')
+        if state['dispatches']>=12 or state['rounds']>=5:
+            raise ValueError('model restart has no remaining budget')
+        safe_targets = [self._covered_target(target) for target in targets]
+        if not safe_targets or len(safe_targets)!=len(set(safe_targets)):
+            raise ValueError('empty/duplicate targets')
+        if not self.injected and self.git('status','--porcelain','--untracked-files=all').strip():
+            raise ValueError('model restart requires a clean Git base')
+        old = {'model_identity_hash':state['model_identity_hash'], 'contract_hash':state['contract_hash']}
+        for key in ('model_conflict', 'decisions', 'gate_results', 'receipts', 'probes'):
+            old[key] = state.pop(key, None)
+        state.setdefault('previous_model_cycles',[]).append(old)
+        for key in ('acceptance_hash','acceptance_material_hash','accepted_material_hash',
+                    'accepted_subject','recovered_result','nfr_exception','findings'):
+            state.pop(key,None)
+        state.update(state='waiting',stage='critic',wait_reason='owner',checkpoint=None,
+                     decisions=[],receipts=[],probes=[],gate_results={},technical_verdict='unobserved',
+                     contract_hash=contract['contract_hash'],contract_files=contract['files'],
+                     requirement_ids=[requirement['id'] for requirement in contract['requirements']],
+                     targets=safe_targets,registry_hash=sha(self.registry_path),
+                     base=self.git('rev-parse','HEAD').strip(),rounds=state['rounds']+1,
+                     models={role:self.config.get('MODEL_'+role.upper()) for role in ROLES},
+                     model_identity_hash=identity_hash,model_bindings=bindings,
+                     model_aliases=self.registry['model_identity']['bindings'],acceptance_verified=False)
+        state['observer_snapshot'] = self._install_observer(change)
+        state['pending_decision'] = self._pending(state,'business')
+        self._event(state,'mechanical','model_cycle_reprepared',previous_execution=old['model_conflict']['execution'])
+        self._save(change,state)
+        return self._public(state)
 
     @contextlib.contextmanager
     def _execution_streams(self, state, execution):
@@ -888,7 +1137,7 @@ class Runtime:
 
     def verify(self, change, actor='reviewer'):
         with self._lock(change):
-            state=self._read(change);self._fresh(state)
+            state=self._read(change);self._require_no_model_conflict(state);self._fresh(state)
             if self.profile_name == 'cpp' and actor == 'nfr' and self._checks_for(actor):
                 if (state['stage'] != 'nfr' or state['state'] not in ('ready', 'waiting')
                         or state.get('pending_decision')):
@@ -1216,7 +1465,7 @@ class Runtime:
                 'Do not include evidence paths.'+pinned)
 
     def _execute(self, actor, request):
-        change=request['change']; state=self._read(change);policy=self.policy(change,actor)
+        change=request['change']; state=self._read(change); self._fresh(state);policy=self.policy(change,actor)
         output=Path(policy['output']);output.mkdir(parents=True,exist_ok=True)
         # Native sandbox denial checks are prerequisites to any business-data dispatch.
         if not self._smokes_current(state):
@@ -1251,9 +1500,9 @@ class Runtime:
         env=self._tool_env(state,actor)
         if policy['provider']=='vk':
             prompt+=self._claude_critic_context(change,contract,env)
-        observation=self._run_observed(change,actor,request['execution'],command,env,prompt,raw,last,
-                                       observer/(request['execution']+'.stderr'))
-        return self._observed_result(observation, output)
+        prompt+='\nInclude provenance with model exactly '+json.dumps(policy['model'])+'. Model observations are never supplied by a role.'
+        return self._run_observed(change,actor,request['execution'],command,env,prompt,raw,last,
+                                  observer/(request['execution']+'.stderr'))
 
     def _install_observer(self, change):
         if sys.version_info<(3,11):
@@ -1299,7 +1548,7 @@ class Runtime:
               'policy':{key:policy[key] for key in ('provider','profile','model')},
               'snapshot_sha256':frozen['sha256'],'control':str(self._dir(change)),
               'outcome':str(observations/(execution+'.json'))}
-        plan_path=observations/(execution+'-plan.json');self._private_file(plan_path,json.dumps(plan))
+        plan_path=self._bind_observer_plan(state, plan)
         # -I -S excludes candidate imports, user site, PYTHONPATH and startup hooks.
         # The protected snapshot contains the complete native/auth bootstrap.
         waiter=subprocess.Popen([frozen['python'],'-I','-S','-B',frozen['path'],str(plan_path)],
@@ -1315,9 +1564,21 @@ class Runtime:
             raise InterruptedError('native exit observer did not publish a completion')
         observed=json.loads(Path(plan['outcome']).read_text())
         if (observed.get('execution')!=execution or observed.get('subject')!=plan['subject']
-                or observed.get('snapshot_sha256')!=frozen['sha256']):
-            raise ValueError('exit observer execution/subject/snapshot mismatch')
+                or observed.get('snapshot_sha256')!=frozen['sha256']
+                or observed.get('request_hash')!=plan['request_hash']):
+            raise ValueError('exit observer request/execution/subject/snapshot mismatch')
         return observed
+
+    def _bind_observer_plan(self, state, plan):
+        checkpoint = state['checkpoint']
+        if (checkpoint['execution'] != plan['execution'] or checkpoint['actor'] != plan['actor']
+                or checkpoint['subject'] != plan['subject'] or checkpoint.get('request_hash')):
+            raise ValueError('invalid or already bound model request')
+        checkpoint['request_hash'] = plan['request_hash'] = digest(plan)
+        self._save(state['change'],state)
+        path = self._dir(state['change'])/'observations'/(plan['execution']+'-plan.json')
+        self._private_file(path,json.dumps(plan))
+        return path
 
     @staticmethod
     def _check_role_evidence(claim, output):
@@ -1357,6 +1618,7 @@ class Runtime:
             fenced=re.fullmatch(r'```(?:json)?\s*(.*?)\s*```',report,re.S)
             claim=json.loads(fenced[1] if fenced else report)
             self._check_role_evidence(claim,output)
+            claim=validate_role_claim(claim, observed['policy']['model'])
             questions=claim.get('questions')
             if (claim.get('technical_verdict') not in ('passed','rejected')
                     or not isinstance(claim.get('summary'),str) or not claim['summary'].strip()
@@ -1364,7 +1626,7 @@ class Runtime:
                     or bool(questions)!=(claim['technical_verdict']=='rejected')):
                 raise ValueError('invalid Claude Code critic report')
             return {**claim,**actual,'fresh_session':True,'tool_free_verified':True,
-                    'usage':[result['usage']],'model_usage':result['modelUsage'],'session_id':result['session_id']}
+                    'usage':[result['usage']],'model_usage':result.get('modelUsage',{}),'session_id':result['session_id']}
         actual.update(fresh_session=any(e.get('type')=='thread.started' for e in events),
                       usage=[e.get('usage') for e in events if e.get('type')=='turn.completed'])
         if observed['exit_code']:
@@ -1375,6 +1637,7 @@ class Runtime:
             raise ValueError('native final claim changed')
         claim=json.loads(Path(observed['last']).read_text())
         self._check_role_evidence(claim, output)
+        claim=validate_role_claim(claim, observed['policy']['model'])
         return {**claim,**actual}
 
     def _guard_script(self, change, actor, marker):
@@ -1429,13 +1692,19 @@ print('''+repr('NATIVE_DENIALS_VERIFIED '+marker)+''')
         with self._lock(change,blocking=False) as acquired:
             if not acquired:
                 raise ValueError('execution active')
-            state=self._read(change);self._fresh(state)
-            if state['state'] in ('running','interrupted'):
+            state=self._read(change);self._require_no_model_conflict(state);self._fresh(state)
+            if actor not in state['model_bindings']:
+                raise ValueError('role is not enabled in this model_identity profile')
+            if state['state'] in ('running','interrupted') or state.get('recovered_result'):
                 raise ValueError('probe requires reconciled checkpoint')
             prior_state=state['state']
-            probe_attempt={'stage':'provider_probe','actor':actor,'kind':'infrastructure','started_at':now(),'cost':None,'cost_unit':'unknown'}
+            execution=uuid.uuid4().hex
+            probe_attempt={'stage':'provider_probe','actor':actor,'execution':execution,
+                           'kind':'infrastructure','started_at':now(),'cost':None,'cost_unit':'unknown'}
+            probe_attempt.update(execution_identity(state['model_bindings'][actor],{}))
             state['attempts'].append(probe_attempt)
-            state.update(state='running',checkpoint={'subject':self._subject(),'execution':uuid.uuid4().hex,'stage':'provider_probe','time':now()})
+            state.update(state='running',checkpoint={'subject':self._subject(),'execution':execution,
+                                                     'stage':'provider_probe','actor':actor,'time':now()})
             self._save(change,state)
             failure_reason='environment'
             try:
@@ -1458,7 +1727,12 @@ print('''+repr('NATIVE_DENIALS_VERIFIED '+marker)+''')
                 else:
                     prompt='Synthetic QA only. Execute exactly this fixed guard command with the terminal tool, then report its exit: '+shlex.join(argv)+'. Do not read other files or invoke any service.'
                 env=self._tool_env(state,actor)
-                completion=self._run_observed(change,actor,state['checkpoint']['execution'],command,env,prompt,raw,last,observer/(marker+'.stderr'),timeout=180)
+                self._fresh(state)
+                self._run_observed(change,actor,execution,command,env,prompt,raw,last,observer/(marker+'.stderr'),timeout=180)
+                state['checkpoint']=self._read(change)['checkpoint']
+                completion=self._model_outcome(state)
+                if self._record_model_identity(state, probe_attempt, completion):
+                    raise ValueError('provider probe discovered model identity conflict')
                 probe_attempt['provider_exit_code']=completion['exit_code']
                 if completion.get('infrastructure_error'):
                     probe_attempt['observer_error']=completion['infrastructure_error']
@@ -1502,6 +1776,9 @@ print('''+repr('NATIVE_DENIALS_VERIFIED '+marker)+''')
                 return receipt
             except Exception as error:
                 probe_attempt.update(finished_at=now(),error_type=type(error).__name__)
+                state['checkpoint']=self._read(change)['checkpoint']
+                if self._pending_model_conflict(state):
+                    raise ValueError('provider probe discovered model identity conflict') from None
                 state.update(state='interrupted' if isinstance(error,InterruptedError) else 'waiting',wait_reason=failure_reason)
                 self._event(state,'infrastructure','provider_probe_failed',error_type=type(error).__name__)
                 self._save(change,state)
@@ -1545,7 +1822,7 @@ print('''+repr('NATIVE_DENIALS_VERIFIED '+marker)+''')
         return path.is_file() and not path.is_symlink() and sha(path)==state.get('acceptance_hash') and load_contract(self._proposal(state['change']))['material_hash']==state.get('acceptance_material_hash') and any(a.get('stage')=='explainer' and a.get('result',{}).get('exit_code')==0 for a in state['attempts'])
 
     def _release_ready(self, state):
-        if state['test_only'] or self.injected or not self._smokes_current(state):
+        if state.get('model_conflict') or state['test_only'] or self.injected or not self._smokes_current(state):
             return False
         for gate in self.profile['gates']:
             if self.profile_name == 'cpp' and gate == 'nfr':
@@ -1575,7 +1852,7 @@ print('''+repr('NATIVE_DENIALS_VERIFIED '+marker)+''')
         with self._lock(change,blocking=False) as acquired:
             if not acquired:
                 raise ValueError('execution active')
-            state=self._read(change);self._fresh(state)
+            state=self._read(change);self._require_no_model_conflict(state);self._fresh(state)
             contract=load_contract(self._proposal(change))
             if (state.get('accepted_material_hash')!=contract['material_hash'] or not state.get('accepted_subject') or state['accepted_subject']!=self._subject()
                     or not self._release_ready(state) or not self._acceptance_current(state)
