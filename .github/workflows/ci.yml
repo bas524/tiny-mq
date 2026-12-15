@@ -26,26 +26,18 @@ concurrency:
 
 jobs:
   build-test:
-    name: Сборка и тесты (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+    name: Сборка и тесты (ubuntu-latest)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - name: Системные зависимости
         run: |
-          if [ "$RUNNER_OS" = "Linux" ]; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq --no-install-recommends \
-              build-essential cmake ninja-build pkg-config \
-              curl zip unzip tar git python3 autoconf automake libtool \
-              uuid-dev
-          else
-            brew install ninja || true
-          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            build-essential cmake ninja-build pkg-config \
+            curl zip unzip tar git python3 autoconf automake libtool \
+            uuid-dev
           cmake --version && ninja --version
 
       - name: Выкачать vcpkg
@@ -103,19 +95,14 @@ jobs:
           TEST_TIMEOUT=900
           ./cmake-build-debug/tiny_mq \
             --gtest_filter='-*Bench*' \
-            --gtest_output=xml:junit-${{ matrix.os }}.xml &
+            --gtest_output=xml:junit-ubuntu-latest.xml &
           pid=$!
           waited=0
           while kill -0 "$pid" 2>/dev/null; do
             if [ "$waited" -ge "$TEST_TIMEOUT" ]; then
               echo "::error::tests hung for ${TEST_TIMEOUT}s — dumping stacks of pid $pid"
-              if [ "$RUNNER_OS" = "macOS" ]; then
-                sample "$pid" 3 -file hang-${{ matrix.os }}.txt || true
-                cat hang-${{ matrix.os }}.txt || true
-              else
-                sudo apt-get install -y -qq gdb >/dev/null 2>&1 || true
-                sudo gdb -p "$pid" -batch -ex 'thread apply all bt' 2>&1 | tee hang-${{ matrix.os }}.txt || true
-              fi
+              sudo apt-get install -y -qq gdb >/dev/null 2>&1 || true
+              sudo gdb -p "$pid" -batch -ex 'thread apply all bt' 2>&1 | tee hang-ubuntu-latest.txt || true
               kill -9 "$pid" || true
               exit 124
             fi
@@ -127,8 +114,8 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: hang-stacks-${{ matrix.os }}
-          path: hang-${{ matrix.os }}.txt
+          name: hang-stacks-ubuntu-latest
+          path: hang-ubuntu-latest.txt
           if-no-files-found: ignore
           retention-days: 14
 
@@ -136,8 +123,8 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: test-report-${{ matrix.os }}
-          path: junit-${{ matrix.os }}.xml
+          name: test-report-ubuntu-latest
+          path: junit-ubuntu-latest.xml
           retention-days: 14
 
   java-message-contract:
@@ -245,31 +232,19 @@ jobs:
           ./cmake-build-asan/tiny_mq --gtest_filter='-*Bench*'
 
   package:
-    name: Дистрибутив (${{ matrix.os }})
+    name: Дистрибутив (ubuntu-latest)
     needs: build-test
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            asset: linux-x86_64
-          - os: macos-latest
-            asset: macos-arm64
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - name: Системные зависимости
         run: |
-          if [ "$RUNNER_OS" = "Linux" ]; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq --no-install-recommends \
-              build-essential cmake ninja-build pkg-config \
-              curl zip unzip tar git python3 autoconf automake libtool \
-              uuid-dev
-          else
-            brew install ninja || true
-          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            build-essential cmake ninja-build pkg-config \
+            curl zip unzip tar git python3 autoconf automake libtool \
+            uuid-dev
 
       - name: Выкачать vcpkg
         uses: actions/checkout@v4
@@ -309,25 +284,7 @@ jobs:
 
       - name: Собрать пакет
         id: pack
-        run: |
-          VERSION=$(sed -n 's/.*VERSION[[:space:]]\+\([0-9][0-9.]*\).*/\1/p' CMakeLists.txt | head -1)
-          PKG="tiny-mq-${VERSION}-${{ matrix.asset }}"
-          mkdir -p "dist/${PKG}/bin" "dist/${PKG}/etc" "dist/${PKG}/share"
-          install -m 0755 cmake-build-releasewithdebuginfo/tiny_mq "dist/${PKG}/bin/tiny_mq"
-          install -m 0644 server/configurations/tiny_mq.properties "dist/${PKG}/etc/tiny_mq.properties"
-          install -m 0644 README.md LICENSE "dist/${PKG}/share/"
-          # Документация функциональности по закрытым спекам.
-          cp -r docs/features "dist/${PKG}/share/docs" 2>/dev/null || true
-          {
-            echo "version=${VERSION}"
-            echo "commit=${GITHUB_SHA}"
-            echo "run=${GITHUB_RUN_ID}"
-            echo "built=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          } > "dist/${PKG}/share/build-info.txt"
-          tar -czf "${PKG}.tar.gz" -C dist "${PKG}"
-          shasum -a 256 "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256"
-          ls -lh "${PKG}.tar.gz"
-          echo "pkg=${PKG}" >> "$GITHUB_OUTPUT"
+        run: bash scripts/package-distribution.sh linux-x86_64
 
       - name: Выгрузить дистрибутив
         uses: actions/upload-artifact@v4
@@ -340,7 +297,7 @@ jobs:
 
   release:
     name: Релиз
-    # Только для тегов вида v* — обычные пуши в master релиз не создают.
+    # Релиз Linux публикуется для тегов вида v*.
     if: startsWith(github.ref, 'refs/tags/v')
     needs: package
     runs-on: ubuntu-latest

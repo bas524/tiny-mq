@@ -100,12 +100,32 @@ Linux CI проверяет эти же файлы под GCC с `-Werror`.
 
 ## Обязательный CI и НФТ
 
-Защита `main`: `strict=true`, `enforce_admins=true`; обязательны шесть checks обычного CI:
-`ASan gate`, `Jakarta Messaging contract (Java)`, `Сборка и тесты (macos-latest)`,
-`Сборка и тесты (ubuntu-latest)`, `Дистрибутив (macos-latest)`, `Дистрибутив (ubuntu-latest)`.
-Основание: [снимок required checks](handoffs/current/72/logs/main-required-ci-checks.json)
-и решение Owner R1 от 2026-11-19. GitHub Performance не требуется: workflow отключён
-глобально и удалён по решению Owner.
+Защита `main` использует `strict=true`, `enforce_admins=true` и четыре
+обязательные проверки GitHub Actions на Linux.
+
+- `Сборка и тесты (ubuntu-latest)`
+- `Дистрибутив (ubuntu-latest)`
+- `ASan gate`
+- `Jakarta Messaging contract (Java)`
+
+Проверки macOS проходят на локальном Mac до слияния. Используй чистую рабочую
+копию проверяемой ревизии, CMake, Ninja и подготовленный vcpkg из тега
+`2026.06.24`. Укажи каталог vcpkg в `VCPKG_ROOT` и выполни команды из корня
+репозитория. Сохрани SHA, JUnit и результат обеих сборок в свидетельствах задачи.
+
+```bash
+cmake --preset debug -DENABLE_TESTS=ON
+cmake --build --preset debug --parallel
+(cd cmake-build-debug && ./tiny_mq --gtest_filter='-*Bench*' \
+  --gtest_output=xml:junit-macos-local.xml)
+cmake --preset release -DENABLE_TESTS=OFF
+cmake --build --preset release --parallel
+```
+
+Теги `v*` публикуют пакет Linux. На Apple Silicon готовую сборку Release можно
+упаковать локально командой `bash scripts/package-distribution.sh macos-arm64`.
+
+Workflow GitHub Performance отключён по решению Owner.
 
 НФТ-бюджет +5%, CPU CV ≤5%, ABBA, девять повторов на сторону и учёт CPU storage workers
 сохраняются; методика — [nfr-gate](.claude/skills/nfr-gate/SKILL.md).
@@ -131,9 +151,9 @@ Conformance — Debug и тесты.
 согласованное окно. Runtime проверяет 15 парных серий по [nfr-gate](.claude/skills/nfr-gate/SKILL.md).
 Наблюдение привязывается к точным исходникам и окружению. Стабильная регрессия
 блокирует переход. При неполном, шумном или устаревшем замере стадия ждёт данные.
-Для публикации действуют все шесть обязательных CI checks. Исключение SDD 72
-ограничено PR №12. Для записи и доставки проверяй persistent и non-persistent
-сообщения, обычный send и commit.
+Для публикации действуют [четыре проверки GitHub Actions и локальная проверка macOS](#обязательный-ci-и-нфт).
+Исключение SDD 72 ограничено PR №12. Для записи и доставки проверяй
+persistent и non-persistent сообщения, обычный send и commit.
 
 [Baseline main](benchmarks/baseline.md) · [CLI](AGENTS.md) ·
 [Приёмка и активация M‑06](tasks/M-06-compact-runtime-provider-smoke.md).
