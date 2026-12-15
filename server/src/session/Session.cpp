@@ -14,6 +14,9 @@
 #include <functional>
 
 namespace tiny_mq {
+namespace {
+thread_local Session* destroyingSession = nullptr;
+}
 
 Session::Session(Connection &connection, Session::AcknowledgeMode mode)
     : _mode(mode),
@@ -27,6 +30,13 @@ Session::Session(Connection &connection, Session::AcknowledgeMode mode)
   }
 }
 Session::~Session() {
+  // Unpublished sessions can be destroyed with Connection::_mutex held;
+  // Connection's member teardown can also run after that mutex is gone.
+  struct Restore {
+    Session* previous;
+    ~Restore() { destroyingSession = previous; }
+  } restore{destroyingSession};
+  destroyingSession = this;
   try {
     close();
   } catch (const std::exception& error) {
@@ -38,30 +48,47 @@ Session::~Session() {
 
 void Session::close() {
   if (SessionDispatch::current == &_dispatch) throw IllegalStateException("cannot close session from its callback");
-  std::lock_guard lock(_closeMutex);
-  if (_closed) return;
-  _closing = true;
-  _dispatch.shutdown();
   std::exception_ptr failure;
-  for (const auto& [id, consumer] : _consumers) {
+  {
+    decltype(_producers) producers;
+    decltype(_consumers) consumers;
+    decltype(_transaction._sends) sends;
+    std::unique_lock lock(_closeMutex);
+    if (_closed) return;
+    _closing = true;
+    _dispatch.shutdown();
+    for (const auto& [id, consumer] : _consumers) {
+      try {
+        consumer->close();
+      } catch (...) {
+        if (!failure) failure = std::current_exception();
+      }
+    }
+    _transaction.clear();
     try {
-      consumer->close();
+      returnClaims(_mode == SESSION_TRANSACTED);
     } catch (...) {
       if (!failure) failure = std::current_exception();
     }
+    for (const auto& [id, producer] : _producers) {
+      producer->_closed = true;
+      producer->_session = nullptr;
+    }
+    for (const auto& [id, consumer] : _consumers) consumer->finishSession();
+    if (destroyingSession != this) {
+      auto& owner = connection();
+      std::lock_guard connectionLock(owner._mutex);
+      if (!owner._closing && !owner._closed) {
+        producers.swap(_producers);
+        consumers.swap(_consumers);
+        sends.swap(_transaction._sends);
+      }
+    }
+    _closed = true;
+    lock.unlock();
+    // Only local owners may be accessed from here: a listener capture's
+    // destructor can reenter Session::close() or Connection::close().
   }
-  _transaction.clear();
-  try {
-    returnClaims(_mode == SESSION_TRANSACTED);
-  } catch (...) {
-    if (!failure) failure = std::current_exception();
-  }
-  for (const auto& [id, producer] : _producers) {
-    producer->_closed = true;
-    producer->_session = nullptr;
-  }
-  for (const auto& [id, consumer] : _consumers) consumer->finishSession();
-  _closed = true;
   if (failure) std::rethrow_exception(failure);
 }
 

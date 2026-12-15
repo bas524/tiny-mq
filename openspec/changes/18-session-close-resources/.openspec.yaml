@@ -1,0 +1,5 @@
+schema: aef
+task_ref: openspec/changes/18-session-close-resources/proposal.md
+status: draft
+version: 0.7
+review_date: 2026-12-15

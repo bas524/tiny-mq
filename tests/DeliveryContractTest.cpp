@@ -13,6 +13,7 @@
 #include <iostream>
 #include <iterator>
 #include <latch>
+#include <memory>
 #ifndef _WIN32
 #include <sys/stat.h>
 #endif
@@ -544,6 +545,67 @@ TEST_F(DeliveryContractTest, ReceiveLifecycle) {
   connection.close();
   EXPECT_FALSE(stopped.get());
   EXPECT_THROW(session.createProducer(queue), IllegalStateException);
+}
+
+// REQ-72-2
+TEST_F(DeliveryContractTest, SessionCloseReleasesOwnedResources) {
+  Exchange exchange(directory);
+  Connection connection(exchange);
+
+  for (auto reliability : {Message::PERSISTENT, Message::NOT_PERSISTENT}) {
+    SCOPED_TRACE(reliability);
+    auto& session = connection.createSession(Session::SESSION_TRANSACTED);
+    const auto sessionId = session.id();
+    const auto queue = session.createDestination(destination::Queue, "close-owned-resources");
+    auto producer = session.createProducer(queue);
+    const auto retainedProducer = session.createProducer(queue);
+    const auto afterClose = session.createTextMessage("send after close", reliability);
+    auto consumer = session.createConsumer(queue);
+    send(session, *producer, "staged until close", reliability);
+    const std::weak_ptr<Producer> ownedProducer = producer;
+    const std::weak_ptr<Consumer> ownedConsumer = consumer;
+    producer.reset();
+    consumer.reset();
+    ASSERT_FALSE(ownedProducer.expired());
+    ASSERT_FALSE(ownedConsumer.expired());
+
+    ASSERT_NO_THROW(session.close());
+    EXPECT_TRUE(ownedProducer.expired());
+    EXPECT_TRUE(ownedConsumer.expired());
+    EXPECT_THROW(retainedProducer->send(afterClose), IllegalStateException);
+    EXPECT_EQ(sessionId, session.id());
+    EXPECT_EQ(Session::SESSION_TRANSACTED, session.acknowledgeMode());
+    EXPECT_NO_THROW(session.close());
+    EXPECT_THROW(session.createProducer(queue), IllegalStateException);
+    EXPECT_THROW(connection.setClientID("after-session-close"), IllegalStateException);
+  }
+}
+
+// REQ-72-2
+TEST_F(DeliveryContractTest, ConnectionCloseRetainsListenerOwnedResources) {
+  Exchange exchange(directory);
+  std::weak_ptr<Consumer> ownedConsumer;
+  std::weak_ptr<int> listenerState;
+  {
+    Connection connection(exchange);
+    auto& session = connection.createSession();
+    const auto queue = session.createDestination(destination::Queue, "connection-close-listener");
+    {
+      const auto consumer = session.createConsumer(queue);
+      const auto state = std::make_shared<int>(0);
+      consumer->setMessageListener([state](Message::Ptr) { ++*state; });
+      ownedConsumer = consumer;
+      listenerState = state;
+    }
+    ASSERT_FALSE(ownedConsumer.expired());
+    ASSERT_FALSE(listenerState.expired());
+
+    ASSERT_NO_THROW(connection.close());
+    EXPECT_FALSE(ownedConsumer.expired());
+    EXPECT_FALSE(listenerState.expired());
+  }
+  EXPECT_TRUE(ownedConsumer.expired());
+  EXPECT_TRUE(listenerState.expired());
 }
 
 // REQ-72-3
