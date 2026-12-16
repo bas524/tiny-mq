@@ -71,7 +71,7 @@ INT, закреплённые фрагменты и применимые кон�
 и остаются справкой для исторических пакетов.
 
 По умолчанию используется профиль `harness` для `.claude/chain`. Для изменений C/C++
-в `server/src` укажи `prepare <change> --profile cpp`. При переходе на `nfr`
+в `server/src` и `clients/cpp` (включая ещё не созданный каталог) укажи `prepare <change> --profile cpp`. При переходе на `nfr`
 запусти `verify <change> --actor nfr` в согласованное окно замера. Область записи,
 SDK и проверки описаны в [PROJECT.md](PROJECT.md), приёмка профиля — в
 [M-06](tasks/M-06-compact-runtime-provider-smoke.md).

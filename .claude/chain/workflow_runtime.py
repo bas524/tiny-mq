@@ -448,6 +448,15 @@ class Runtime:
         if self.profile_name in self.unavailable_profiles or self.profile_name not in self.registry.get('profiles',{}):
             raise ValueError('unknown or unavailable check profile')
         self.profile = self.registry['profiles'][self.profile_name]
+        optional = self.profile.get('optional_code_paths', [])
+        if (not isinstance(optional, list) or any(not isinstance(name, str) or not name
+                or Path(name).is_absolute() or '..' in Path(name).parts
+                or name not in self.profile.get('code_paths', []) for name in optional)):
+            raise ValueError('invalid optional profile scope')
+        for name in optional:
+            base = self.root / name
+            if base.is_symlink() or (base.exists() and not base.is_dir()):
+                raise ValueError('optional profile scope must be a directory')
 
     def git(self, *args):
         result = subprocess.run(['git','-c','core.hooksPath=/dev/null',*args],cwd=self.root,capture_output=True,text=True,
@@ -632,7 +641,8 @@ class Runtime:
         for name in self.profile.get('code_paths',[]):
             base=self.root/name
             if Path(name).is_absolute() or '..' in Path(name).parts:raise ValueError('invalid profile scope')
-            if target==base or base.is_dir() and target.is_relative_to(base):return str(target)
+            if (target == base or (base.is_dir() or name in self.profile.get('optional_code_paths', []))
+                    and target.is_relative_to(base)):return str(target)
         raise ValueError('target outside checked profile scope: '+value)
 
     def prepare(self, change, targets=None):
@@ -1137,6 +1147,8 @@ class Runtime:
             path=self.root/name
             if Path(name).is_absolute() or '..' in Path(name).parts or not path.resolve().is_relative_to(self.root):
                 raise ValueError('registered dependency escapes root')
+            if not path.exists() and not path.is_symlink() and name in self.profile.get('optional_code_paths', []):
+                continue
             paths=sorted(path.rglob('*')) if path.is_dir() else [path]
             for item in paths:
                 if item.is_symlink():

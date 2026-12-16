@@ -137,7 +137,8 @@ class WorkflowRuntimeTest(unittest.TestCase):
         registry = root / '.claude/chain/workflow-checks.json'
         data = json.loads(registry.read_text())
         data['profiles']['cpp'] = {
-            'code_paths': ['server/src'],
+            'code_paths': ['server/src', 'clients/cpp'],
+            'optional_code_paths': ['clients/cpp'],
             'gates': ['reviewer', 'nfr', 'conformance', 'security'],
             'checks': [{'id': 'cpp-fixture', 'argv': [sys.executable, '-c', 'print("cpp check")'],
                         'actors': ['reviewer']}],
@@ -169,10 +170,98 @@ class WorkflowRuntimeTest(unittest.TestCase):
         shutil.copytree(self.f.change, proposal)
         metadata = proposal / '.openspec.yaml'
         metadata.write_text(metadata.read_text().replace('79-demo', change))
-        state = runtime.prepare(change, targets=['server/src/demo.cpp'])
+        state = runtime.prepare(change, targets=['server/src/demo.cpp', 'clients/cpp/src/Client.cpp'])
         self.assertEqual(state['profile'], 'cpp')
         self.assertEqual(state['dispatches'], 0)
         self.assertEqual(Runtime(self.f.root, change=change).status(change)['profile'], 'cpp')
+
+    def test_cpp_optional_client_scope_and_hash(self):
+        from workflow_runtime import Runtime
+        runtime, source = self.cpp_fixture()
+        old = runtime._input_hash()
+        runtime.profile['optional_code_paths'] = ['clients/cpp']
+        self.assertEqual(old, runtime._input_hash())
+        client = 'clients/cpp/src/Client.cpp'
+        self.assertEqual(runtime._covered_target(client), str(self.f.root / client))
+        for name in ('clients/java/Client.cpp', 'clients/cpp/CMakeLists.txt',
+                     'clients/cpp/tests/Test.cpp', '../escape.cpp', 'server/src'):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                runtime._covered_target(name)
+        self.assertRaises(ValueError, self.runtime._covered_target, client)
+        path = self.f.root / client
+        path.parent.mkdir(parents=True)
+        path.write_text('int client;')
+        changed = runtime._input_hash()
+        self.assertNotEqual(old, changed)
+        path.write_text('int changed_client;')
+        self.assertNotEqual(changed, runtime._input_hash())
+        path.unlink()
+        path.symlink_to(source)
+        self.assertRaises(ValueError, runtime._covered_target, client)
+        path.unlink()
+        shutil.rmtree(self.f.root / 'clients/cpp')
+        (self.f.root / 'clients/cpp').symlink_to(source.parent, target_is_directory=True)
+        self.assertRaises(ValueError, runtime._covered_target, client)
+        runtime.profile['code_paths'].append('required.cpp')
+        self.assertRaisesRegex(ValueError, 'missing registered', runtime._input_hash)
+        data = json.loads(runtime.registry_path.read_text())
+        data['profiles']['cpp']['optional_code_paths'] = ['clients/java']
+        runtime.registry_path.write_text(json.dumps(data))
+        self.assertRaisesRegex(ValueError, 'invalid optional', Runtime, self.f.root, profile='cpp')
+
+    def test_cpp_nfr_client_snapshot_on_old_base(self):
+        from workflow_cpp import BUILD_INPUTS, build_nfr_pair, source_files, source_identity
+        root = self.f.root
+        for name in BUILD_INPUTS:
+            path = root / name
+            if name in ('external', 'server', 'tests'):
+                path.mkdir(exist_ok=True)
+                path = path / 'fixture.cpp'
+            path.write_text('baseline')
+        java = root / 'clients/java/Client.java'
+        java.parent.mkdir(parents=True)
+        java.write_text('old java')
+        self.f.git('add', '.')
+        self.f.git('commit', '-qm', 'old server base with java')
+        base = self.f.git('rev-parse', 'HEAD').strip()
+        before = source_identity(source_files(root), root)
+        java.write_text('new java')
+        self.assertEqual(before, source_identity(source_files(root), root))
+        client = root / 'clients/cpp/src/Client.cpp'
+        client.parent.mkdir(parents=True)
+        client.write_text('int client;')
+        cmake = root / 'clients/cpp/CMakeLists.txt'
+        cmake.write_text('add_library(client src/Client.cpp)')
+        client_identity = source_identity(source_files(root), root)
+        self.assertNotEqual(before, client_identity)
+        cmake.write_text(cmake.read_text() + '\n# changed build input')
+        self.assertNotEqual(client_identity, source_identity(source_files(root), root))
+        def fake_build(argv, **kwargs):
+            if argv[0] == 'cmake':
+                if '--build' in argv:
+                    folder = Path(argv[2]); folder.mkdir(exist_ok=True)
+                    (folder / 'tiny_mq').write_text('binary')
+                return subprocess.CompletedProcess(argv, 0)
+            return real_run(argv, **kwargs)
+        real_run = subprocess.run
+        output = root / 'snapshot'; output.mkdir()
+        with patch('workflow_cpp.cmake_environment', return_value=({}, [])), patch('workflow_cpp.subprocess.run', side_effect=fake_build):
+            build_nfr_pair(root, output, base)
+        self.assertFalse((output / 'baseline-src/clients/cpp').exists())
+        self.assertFalse((output / 'baseline-src/clients/java').exists())
+        self.assertEqual((output / 'candidate-src/clients/cpp/src/Client.cpp').read_text(), client.read_text())
+        self.assertTrue((output / 'candidate-src/clients/cpp/CMakeLists.txt').is_file())
+        shutil.rmtree(root / 'clients/cpp')
+        (root / 'server/fixture.cpp').write_text('changed server')
+        output = root / 'server-snapshot'; output.mkdir()
+        with patch('workflow_cpp.cmake_environment', return_value=({}, [])), patch('workflow_cpp.subprocess.run', side_effect=fake_build):
+            build_nfr_pair(root, output, base)
+        (root / 'clients/cpp').write_text('invalid blob')
+        self.assertRaisesRegex(ValueError, 'must be a directory', list, source_files(root))
+        self.f.git('add', 'clients/cpp'); self.f.git('commit', '-qm', 'invalid optional root')
+        output = root / 'bad-snapshot'; output.mkdir()
+        with self.assertRaisesRegex(ValueError, 'must be a tree'):
+            build_nfr_pair(root, output, self.f.git('rev-parse', 'HEAD').strip())
 
     def test_cpp_missing_nfr_measurement_cannot_advance(self):
         from workflow_runtime import sha
