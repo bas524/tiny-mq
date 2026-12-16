@@ -55,8 +55,9 @@ OpenAI и DeepSeek используют прямые подключения. К�
 
 | Роли | Модель | Обёртка и провайдер |
 |---|---|---|
-| analyst, orchestrator, producer, specialist-conformance, doc-writer, platform-agent, knowledge-gardener | `gpt-6.1-sol` | `codex-openai`, встроенный OpenAI |
+| analyst, orchestrator, producer, platform-agent, knowledge-gardener | `gpt-6.1-sol` | `codex-openai`, встроенный OpenAI |
 | spec-critic | `claude-opus-5-5` | Native Runtime, Claude Code без инструментов, корпоративный VK Messages |
+| specialist-conformance, doc-writer | `claude-deepseek-flash` | Native Runtime, Codex с платформенной песочницей, корпоративный VK Responses, API ID `deepseek-flash` |
 | reviewer, specialist-nfr, specialist-security | `deepseek-v4-pro` | `codex-deepseek-pro`, профиль `deepseek-pro` |
 | explainer | `deepseek-flash` | `codex-deepseek`, профиль `deepseek` |
 
@@ -65,7 +66,9 @@ OpenAI ведёт разбор требования и авторскую ста
 DeepSeek Flash читает результаты для объяснения. Оба профиля DeepSeek
 используют прямой `https://api.deepseek.com/`; учётные данные читает
 локальный Codex. Для корпоративной пробы оператор передаёт `VK_AI_TOKEN`
-доверенному процессу. Обновление модели, провайдера и исполняемой
+доверенному процессу. Для `vk-responses` используй `provider-probe <change> --actor conformance`.
+Проверка выполнения инструмента Codex подтверждает этот маршрут отдельно от пробы
+Opus. Обновление модели, провайдера и исполняемой
 привязки проходит после явного согласования Owner.
 
 Native Runtime проверяет ID и семейства в `model_identity` файла
@@ -75,9 +78,8 @@ Native Runtime проверяет ID и семейства в `model_identity` �
 и Reviewer также различаются по семейству. Проект задаёт соответствия явно.
 Проверить установку без запросов к моделям можно командой
 `python3 -B .claude/chain/aef.py model-check --profile cpp`.
-Текущие назначения Conformance и DocWriter совпадают с Producer, поэтому
-до решения Owner новые исполнения заблокированы. Для старых checkpoint
-доступны `status` и `audit`.
+Корпоративное назначение `claude-deepseek-flash` и прямое `deepseek-flash`
+имеют один канонический ID. Для старых checkpoint доступны `status` и `audit`.
 
 В журнале исполнений `declared` означает назначение, включая прежние записи
 без отметки. Подтверждение `observed` требует отдельного поля защищённого

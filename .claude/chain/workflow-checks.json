@@ -7,7 +7,8 @@
       "claude-opus-5-5": {"id": "claude-opus-5-5", "family": "claude-opus"},
       "gpt-6.1-sol": {"id": "gpt-6.1-sol", "family": "gpt-6"},
       "deepseek-v4-pro": {"id": "deepseek-v4-pro", "family": "deepseek-v4"},
-      "deepseek-flash": {"id": "deepseek-flash", "family": "deepseek-v4"}
+      "deepseek-flash": {"id": "deepseek-flash", "family": "deepseek-v4"},
+      "claude-deepseek-flash": {"id": "deepseek-flash", "family": "deepseek-v4"}
     }
   },
   "profiles": {

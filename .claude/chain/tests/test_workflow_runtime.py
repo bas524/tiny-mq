@@ -460,6 +460,41 @@ class WorkflowRuntimeTest(unittest.TestCase):
             runtime.resume(self.change, 'Check previous model binding')
         self.assertEqual(runtime._read(self.change)['models']['critic'], 'deepseek-v4-pro')
 
+    def test_flash_route_keeps_codex_tools_in_role_sandbox(self):
+        state = self.runtime._read(self.change)
+        state['models'].update(conformance='claude-deepseek-flash',docwriter='claude-deepseek-flash')
+        state['models']['critic']='claude-opus-5-5'
+        self.runtime._save(self.change,state)
+        version = subprocess.CompletedProcess([],0,'codex-cli 0.170.0','')
+        with (patch('workflow_runtime.shutil.which',return_value=sys.executable),
+              patch('workflow_runtime.subprocess.run',return_value=version),
+              patch.dict(os.environ,{'VK_AI_TOKEN':'SYNTHETIC_FLASH_TOKEN'})):
+            for actor in ('conformance','docwriter'):
+                with self.subTest(actor=actor):
+                    policy=self.runtime.policy(self.change,actor)
+                    command=self.runtime._stage_command(self.change,actor,self.f.root/'last.json')
+                    self.assertEqual(policy['provider'],'vk-responses')
+                    self.assertEqual(policy['write_source_paths'],[])
+                    self.assertEqual(policy['write_paths'],[policy['output']])
+                    self.assertTrue(policy['proxy_enabled'])
+                    self.assertFalse(policy['network_enabled'])
+                    self.assertFalse(policy['mcp_enabled'])
+                    self.assertFalse(policy['approval_escalation'])
+                    self.assertEqual(command[command.index('--model')+1],'deepseek-flash')
+                    self.assertEqual(command[command.index('-p')+1],'vk-responses')
+                    self.assertIn('approval_policy="never"',command)
+                    self.assertIn('shell_environment_policy.inherit="none"',command)
+                    self.assertNotIn('SYNTHETIC_FLASH_TOKEN',' '.join(command))
+                    self.assertNotIn('VK_AI_TOKEN',self.runtime._tool_env(state,actor))
+            self.assertIn('--tools',self.runtime._stage_command(self.change,'critic',self.f.root/'last.json'))
+            self.assertEqual(self.runtime.policy(self.change,'explainer')['provider'],'deepseek')
+        for actor in ('critic','producer','reviewer','nfr','security','explainer'):
+            forbidden=copy.deepcopy(state)
+            forbidden['models'][actor]='claude-deepseek-flash'
+            with (self.subTest(actor=actor), patch.object(self.runtime,'_read',return_value=forbidden),
+                  self.assertRaisesRegex(ValueError,'Flash Responses route is limited')):
+                self.runtime.policy(self.change,actor)
+
     def test_corporate_provider_frozen_credential_channel(self):
         from workflow_runtime import _FROZEN_HOST
 
@@ -560,12 +595,15 @@ class WorkflowRuntimeTest(unittest.TestCase):
 
         state = self.runtime._read(self.change)
         state['models']['critic'] = 'claude-opus-5-5'
+        state['models']['conformance'] = 'claude-deepseek-flash'
+        state['models']['docwriter'] = 'claude-deepseek-flash'
         probe_log = self.f.root / 'synthetic-probe-log'
         probe_log.write_text('synthetic observation')
         self.runtime._save(self.change, state)
         with (patch.object(self.runtime, '_provider_metadata_current', return_value=True),
               patch('workflow_runtime.shutil.which', return_value=sys.executable)):
-            for actor, provider in (('producer', 'openai'), ('reviewer', 'deepseek'), ('critic', 'vk')):
+            for actor, provider in (('producer', 'openai'), ('reviewer', 'deepseek'), ('critic', 'vk'),
+                                    ('conformance', 'vk-responses')):
                 self.assertFalse(self.runtime._smokes_current(state))
                 state['probes'].append({
                     'provider': provider, 'actor': actor, 'test_only': False, 'exit_code': 0,
@@ -575,7 +613,7 @@ class WorkflowRuntimeTest(unittest.TestCase):
                     'native_log': str(probe_log), 'native_log_sha256': sha(probe_log),
                 })
             self.assertTrue(self.runtime._smokes_current(state))
-            state['probes'][-1]['provider'] = 'openai'
+            state['probes'][-1]['provider'] = 'vk'
             self.assertFalse(self.runtime._smokes_current(state))
 
     def test_receipt_subject_and_environment(self):

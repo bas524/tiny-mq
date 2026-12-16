@@ -61,6 +61,22 @@ def observed_fixture(runtime, change, actor, execution, command, prompt, raw, la
 
 
 class ModelRegistryTest(unittest.TestCase):
+    def test_installed_flash_alias_keeps_canonical_model_and_provider_independence(self):
+        root=Path(__file__).resolve().parents[3]
+        for profile in ('harness','cpp'):
+            bindings=Runtime(root,profile=profile).model_check()['bindings']
+            self.assertEqual(bindings['producer']['model'],'gpt-6.1-sol')
+            self.assertEqual(bindings['reviewer']['model'],'deepseek-v4-pro')
+            for role in ('conformance','docwriter'):
+                self.assertEqual(bindings[role]['model'],'claude-deepseek-flash')
+                self.assertEqual(bindings[role]['id'],bindings['explainer']['id'])
+                self.assertEqual(bindings[role]['family'],bindings['explainer']['family'])
+        runtime=Runtime(root)
+        policy=runtime.registry['model_identity']
+        with self.assertRaisesRegex(ValueError,'producer and conformance use the same model'):
+            bind_models(policy,{'producer':'deepseek-flash','conformance':'claude-deepseek-flash'},
+                        ('producer','conformance'))
+
     def test_aliases_families_disabled_roles_and_invalid_registry(self):
         roles = ('producer','reviewer','critic','docwriter')
         models = dict(zip(roles, ('p','r','c','d')))

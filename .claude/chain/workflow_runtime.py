@@ -114,6 +114,9 @@ def private_file(path, text, mode=0o600):
 
 VK_MODEL = 'claude-opus-5-5'
 VK_BASE_URL = 'https://ai-proxy.vk.team'
+VK_RESPONSES = 'vk-responses'
+VK_FLASH_ALIAS = 'claude-deepseek-flash'
+VK_FLASH_API_MODEL = 'deepseek-flash'
 VK_TOKEN_KEY = 'VK_AI_TOKEN'
 VK_TOKEN_LIMIT = 4096
 
@@ -121,11 +124,28 @@ VK_TOKEN_LIMIT = 4096
 def provider_binding(model):
     if model == VK_MODEL:
         return 'vk', 'claude-code', VK_BASE_URL
+    if model == VK_FLASH_ALIAS:
+        return VK_RESPONSES, VK_RESPONSES, VK_BASE_URL+'/v1'
     if isinstance(model, str) and model.startswith('deepseek-'):
         return 'deepseek', 'deepseek' if model == 'deepseek-flash' else 'deepseek-pro', 'https://api.deepseek.com/'
     if isinstance(model, str) and model.startswith('gpt-'):
         return 'openai', None, 'https://api.openai.com/v1/'
     raise ValueError('unapproved model provider')
+
+
+def validate_provider_role(provider, actor):
+    if provider=='vk' and actor!='critic':
+        raise ValueError('corporate Claude Code route is limited to the critic')
+    if provider==VK_RESPONSES and actor not in ('conformance','docwriter'):
+        raise ValueError('corporate Flash Responses route is limited to conformance and docwriter')
+
+
+def api_model(model):
+    return VK_FLASH_API_MODEL if model==VK_FLASH_ALIAS else model
+
+
+def uses_corporate_token(provider):
+    return provider in ('vk', VK_RESPONSES)
 
 
 def claude_arguments(model):
@@ -147,6 +167,11 @@ def load_provider_layer(profile, config_home=None):
     if sys.version_info<(3,11):
         raise ValueError('provider/auth transport requires Python >=3.11 with stdlib tomllib')
     import tomllib
+    if profile==VK_RESPONSES:
+        return {'provider':{'name':'Corporate VK Responses','base_url':VK_BASE_URL+'/v1',
+                            'wire_api':'responses','supports_websockets':False,
+                            'http_headers':{'Plugin-Type':'codex'}},
+                'auth':{'command':str(Path('/bin/cat').resolve()),'args':[]}}
     if profile not in ('deepseek','deepseek-pro'):
         raise ValueError('unapproved provider profile')
     home=Path(config_home) if config_home is not None else Path(os.environ.get('CODEX_HOME',str(Path.home()/'.codex')))
@@ -187,12 +212,12 @@ def provider_launch(control, policy, command, env, credential=None):
         yield command,env,{'provider':'openai','profile':None}
         return
     provider=policy['provider']
+    if uses_corporate_token(provider) and not valid_corporate_token(credential):
+        raise ValueError('corporate provider credential unavailable or invalid')
     parent=Path(control)/'private'
     if parent.is_symlink():raise ValueError('private provider control path is a symlink')
     parent.mkdir(mode=0o700,exist_ok=True);os.chmod(parent,0o700)
     if provider=='vk':
-        if not valid_corporate_token(credential):
-            raise ValueError('corporate provider credential unavailable or invalid')
         with tempfile.TemporaryDirectory(prefix='claude-',dir=parent) as temporary:
             # Model-side commands and MCP are disabled. Run from the private directory
             # to prevent loading project instructions and workspace configuration.
@@ -214,7 +239,12 @@ def provider_launch(control, policy, command, env, credential=None):
     with tempfile.TemporaryDirectory(prefix='provider-',dir=parent) as temporary:
         private=Path(temporary);os.chmod(private,0o700)
         spec=private/'auth.json';bridge=private/'auth-bridge.py'
-        private_file(spec,json.dumps({**layer['auth'],'codex_home':os.environ.get('CODEX_HOME',str(Path.home()/'.codex'))}))
+        auth=layer['auth']
+        if provider==VK_RESPONSES:
+            token=private/'token'
+            private_file(token,credential.decode('ascii'))
+            auth={**auth,'args':[str(token)]}
+        private_file(spec,json.dumps({**auth,'codex_home':os.environ.get('CODEX_HOME',str(Path.home()/'.codex'))}))
         private_file(bridge,
             'import json,os,sys\nfrom pathlib import Path\n'
             'try:\n'
@@ -229,6 +259,9 @@ def provider_launch(control, policy, command, env, credential=None):
         fields=[]
         for key in ('name','base_url','wire_api','supports_websockets'):
             if key in effective:fields.append(key+'='+json.dumps(effective[key]))
+        if provider==VK_RESPONSES:
+            header=effective['http_headers']['Plugin-Type']
+            fields.append('http_headers={"Plugin-Type"='+json.dumps(header)+'}')
         fields.append('auth={command='+json.dumps(sys.executable)+',args=["-I","-S","-B",'+json.dumps(str(bridge))+']}')
         setting='model_providers.'+provider+'={'+','.join(fields)+'}'
         launch=list(command[:-1])+['-c',setting,'-']
@@ -240,6 +273,8 @@ def provider_launch(control, policy, command, env, credential=None):
             metadata['supports_websockets']=layer['provider']['supports_websockets']
         client_env=dict(env,CODEX_HOME=str(private))
         client_env.pop(VK_TOKEN_KEY,None)
+        if provider==VK_RESPONSES:
+            metadata.update(api_model=api_model(policy['model']),client='codex',tool_mode='sandboxed')
         yield launch,client_env,metadata
 
 
@@ -294,6 +329,7 @@ def validate_plan(plan_path, snapshot_path=None):
         raise ValueError('observer plan/checkpoint binding mismatch')
     actor=plan['actor'];model=state['models'][actor]
     provider,profile,_=provider_binding(model)
+    validate_provider_role(provider,actor)
     policy={'provider':provider,'profile':profile,'model':model}
     if plan['provider']!=provider or plan['policy']!=policy:
         raise ValueError('observer role/provider binding mismatch')
@@ -310,8 +346,12 @@ def validate_plan(plan_path, snapshot_path=None):
     if not isinstance(command,list) or not command or not all(isinstance(x,str) for x in command):
         raise ValueError('invalid observer client argv')
     if provider=='vk':
-        if actor!='critic' or command[1:]!=claude_arguments(model):
+        if command[1:]!=claude_arguments(model):
             raise ValueError('observer corporate critic command mismatch')
+    if provider==VK_RESPONSES:
+        expected=['exec','--ignore-user-config','--ignore-rules','--json','--model',api_model(model)]
+        if command[1:7]!=expected or command.count('--model')!=1:
+            raise ValueError('observer corporate Flash command mismatch')
     if not Path(command[0]).is_absolute() or sha(Path(command[0]).resolve())!=plan['binary_sha256']:
         raise ValueError('native binary changed before dispatch')
     timeout=plan.get('timeout',600)
@@ -325,7 +365,7 @@ def observe(plan_path, snapshot_path=None):
     record={key:value for key,value in plan.items() if key!='prompt'}
     record.update(exit_code=None,completed_at=None)
     try:
-        credential=sys.stdin.buffer.read(VK_TOKEN_LIMIT+1) if policy['provider']=='vk' else None
+        credential=sys.stdin.buffer.read(VK_TOKEN_LIMIT+1) if uses_corporate_token(policy['provider']) else None
         with provider_launch(control,policy,plan['argv'],dict(os.environ),credential) as (argv,env,metadata):
             record.update(argv=argv,provider_metadata=metadata)
             with Path(plan['raw_log']).open('x') as stdout,Path(plan['stderr']).open('x') as stderr:
@@ -479,6 +519,9 @@ class Runtime:
         active = [role for role in ROLES
                   if role not in ('nfr', 'conformance', 'security') or role in self.profile['gates']]
         bindings = bind_models(policy, models, active)
+        for role, binding in bindings.items():
+            provider = _FROZEN_HOST['provider_binding'](binding['model'])[0]
+            _FROZEN_HOST['validate_provider_role'](provider,role)
         identity_hash = digest({'policy':policy, 'bindings':bindings, 'chain_env_sha256':self.config_hash})
         if state is not None:
             if (state.get('model_identity_hash')!=identity_hash or state.get('model_bindings')!=bindings
@@ -1336,8 +1379,7 @@ class Runtime:
         if not model:
             raise ValueError('missing role model')
         provider, profile, base_url = _FROZEN_HOST['provider_binding'](model)
-        if provider=='vk' and actor!='critic':
-            raise ValueError('corporate Claude Code route is limited to the critic')
+        _FROZEN_HOST['validate_provider_role'](provider,actor)
         binding = _FROZEN_HOST['provider_binding']
         producer_provider = binding(state['models']['producer'])[0]
         for independent_actor in ('critic', 'reviewer'):
@@ -1347,7 +1389,8 @@ class Runtime:
         writes=[self._covered_target(str(Path(target).relative_to(self.root))) for target in state['targets']] if actor=='producer' else []
         return {'actor':actor,'model':model,'provider':provider,'base_url':base_url,'profile':profile,
                 'write_paths':writes+[str(output)], 'write_source_paths':writes,'output':str(output),
-                'fresh_session':True,'network_enabled':False,'mcp_enabled':False,'proxy_enabled':provider=='vk','approval_escalation':False}
+                'fresh_session':True,'network_enabled':False,'mcp_enabled':False,
+                'proxy_enabled':_FROZEN_HOST['uses_corporate_token'](provider),'approval_escalation':False}
 
     def _permissions(self, change, actor, check_output=None):
         policy=self.policy(change,actor)
@@ -1391,7 +1434,7 @@ class Runtime:
 
     @staticmethod
     def _provider_credential(policy):
-        if policy['provider'] != 'vk':
+        if not _FROZEN_HOST['uses_corporate_token'](policy['provider']):
             return None
         key = _FROZEN_HOST['VK_TOKEN_KEY']
         credential = os.fsencode(os.environ.get(key, ''))
@@ -1415,7 +1458,8 @@ class Runtime:
         if version.returncode or '0.170.0' not in version.stdout:
             raise ValueError('native permissions require validated Codex 0.170.0')
         policy=self.policy(change,actor)
-        command=[binary,'exec','--ignore-user-config','--ignore-rules','--json','--model',policy['model'],'-C',str(self.root),'-o',str(last_message)]
+        command=[binary,'exec','--ignore-user-config','--ignore-rules','--json','--model',
+                 _FROZEN_HOST['api_model'](policy['model']),'-C',str(self.root),'-o',str(last_message)]
         if policy['profile']:
             command+=['-p',policy['profile']]
         # Real launch uses a minimal private profile, never the arbitrary user profile.
@@ -1790,6 +1834,11 @@ print('''+repr('NATIVE_DENIALS_VERIFIED '+marker)+''')
         if metadata.get('provider')!=policy['provider']:return False
         if policy['provider']=='openai':return metadata.get('profile') is None
         if policy['provider']=='vk':return metadata==_FROZEN_HOST['claude_metadata']()
+        if policy['provider']==_FROZEN_HOST['VK_RESPONSES'] and (
+            metadata.get('api_model')!=_FROZEN_HOST['api_model'](policy['model'])
+            or metadata.get('client')!='codex' or metadata.get('tool_mode')!='sandboxed'
+        ):
+            return False
         layer=self._load_provider_layer(policy['profile'])
         return (metadata.get('profile')==policy['profile']
                 and metadata.get('base_url')==layer['provider']['base_url']

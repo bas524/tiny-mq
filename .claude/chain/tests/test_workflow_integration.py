@@ -219,6 +219,88 @@ main(['next','79-demo'],runtime=r)
 
 
 class NativeExecutionIntegrationTest(unittest.TestCase):
+    def test_frozen_flash_adapter_pins_header_model_and_private_auth(self):
+        from workflow_runtime import Runtime
+
+        fixture=WorkflowFixture()
+        self.addCleanup(fixture.close)
+        install_fixture_identity(fixture)
+        env_file=fixture.root/'.claude/chain/chain.env'
+        config=env_file.read_text().replace('MODEL_CONFORMANCE=gpt-fixture-conformance',
+                                           'MODEL_CONFORMANCE=claude-deepseek-flash')
+        env_file.write_text(config.replace('MODEL_DOCWRITER=gpt-fixture-docwriter',
+                                           'MODEL_DOCWRITER=claude-deepseek-flash'))
+        fixture.git('add',str(env_file))
+        fixture.git('commit','-qm','pin corporate Flash roles in temporary fixture')
+        binary_dir=fixture.root/'handoffs'/'fixture-bin'
+        binary_dir.mkdir(parents=True)
+        client=binary_dir/'codex'
+        client.write_text('#!'+sys.executable+'\n'+r"""
+import json,os,subprocess,sys,tomllib
+from pathlib import Path
+args=sys.argv[1:]
+if args==['--version']:
+    print('codex-cli 0.170.0')
+    raise SystemExit(0)
+assert args[args.index('--model')+1]=='deepseek-flash'
+assert args[args.index('-p')+1]=='vk-responses'
+provider_setting=next(arg for arg in args if arg.startswith('model_providers.vk-responses='))
+provider=tomllib.loads(provider_setting)['model_providers']['vk-responses']
+assert provider['base_url']=='https://ai-proxy.vk.team/v1'
+assert provider['wire_api']=='responses'
+assert provider['http_headers']=={'Plugin-Type':'codex'}
+assert not provider['supports_websockets']
+secret=''.join(('SYNTHETIC_', 'FLASH_TOKEN'))
+assert 'VK_AI_TOKEN' not in os.environ
+assert all(secret not in value for value in args)
+assert sys.stdin.read()=='Synthetic Flash fixture'
+private=Path(os.environ['CODEX_HOME'])
+assert private.stat().st_mode & 0o777==0o700
+assert (private/'token').stat().st_mode & 0o777==0o600
+auth=provider['auth']
+key=subprocess.check_output([auth['command'],*auth['args']],text=True)
+assert key==secret
+Path(args[args.index('-o')+1]).write_text(json.dumps({
+    'technical_verdict':'passed','questions':[],
+    'provenance':{'model':'claude-deepseek-flash'},
+}))
+print('{"type":"thread.started"}')
+print('{"type":"turn.completed"}')
+""")
+        client.chmod(0o700)
+        runtime=Runtime(fixture.root)
+        change='79-demo'
+        runtime.prepare(change)
+        state=runtime._read(change)
+        observer=Path(state['output'])/'observer'
+        observer.mkdir(parents=True)
+        secret='SYNTHETIC_FLASH_TOKEN'
+        with patch.dict(os.environ,{'PATH':str(binary_dir)+os.pathsep+os.environ['PATH'],'VK_AI_TOKEN':secret}):
+            for execution,wire_model in (('flash-good','deepseek-flash'),('flash-wrong','deepseek-v4-flash')):
+                state=runtime._read(change)
+                state['checkpoint']={'subject':runtime._subject(),'execution':execution,
+                                     'stage':'conformance','actor':'conformance'}
+                runtime._save(change,state)
+                last=observer/(execution+'-last.json')
+                raw=observer/(execution+'.jsonl')
+                command=runtime._stage_command(change,'conformance',last)
+                command[command.index('--model')+1]=wire_model
+                launch=lambda:runtime._run_observed(change,'conformance',execution,command,
+                    runtime._tool_env(state,'conformance'),'Synthetic Flash fixture',raw,last,
+                    observer/(execution+'.stderr'))
+                if execution=='flash-wrong':
+                    with self.assertRaisesRegex(InterruptedError,'did not publish'):
+                        launch()
+                    self.assertFalse(raw.exists())
+                    continue
+                observed=launch()
+                self.assertEqual(observed['exit_code'],0)
+                self.assertEqual(observed['provider_metadata']['api_model'],'deepseek-flash')
+                self.assertTrue(runtime._provider_metadata_current(observed,change))
+                self.assertNotIn(secret,json.dumps(observed))
+                self.assertNotIn(secret,raw.read_text())
+        self.assertFalse(list((runtime._dir(change)/'private').glob('provider-*')))
+
     def test_mutable_controller_cannot_replace_observer(self):
         """REQ-79-4: immutable control, actual exit/log provenance and auth cleanup."""
         import importlib.util
