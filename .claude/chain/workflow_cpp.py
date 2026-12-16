@@ -111,12 +111,17 @@ def run_checks(root, output, mode):
 
 
 BUILD_INPUTS = ('CMakeLists.txt', 'CMakePresets.json', 'vcpkg.json', 'external', 'server', 'tests')
+OPTIONAL_BUILD_INPUTS = ('clients/cpp',)
 GIT = ('git', '-c', 'core.hooksPath=/dev/null')
 
 
 def source_files(root):
+    for name in OPTIONAL_BUILD_INPUTS:
+        base = _safe_path(root, name, missing=True)
+        if base.exists() and not base.is_dir():
+            raise ValueError('optional C++ build input must be a directory: ' + name)
     paths = subprocess.check_output(
-        [*GIT, 'ls-files', '--cached', '--others', '--exclude-standard', '-z', '--', *BUILD_INPUTS],
+        [*GIT, 'ls-files', '--cached', '--others', '--exclude-standard', '-z', '--', *BUILD_INPUTS, *OPTIONAL_BUILD_INPUTS],
         cwd=root, text=True,
     ).split('\0')
     for name in sorted(set(paths) - {''}):
@@ -163,7 +168,15 @@ def build_nfr_pair(root, output, base):
     baseline.mkdir()
     candidate.mkdir()
     archive = output / 'baseline.tar'
-    subprocess.run([*GIT, 'archive', '--format=tar', '-o', str(archive), base, '--', *BUILD_INPUTS],
+    optional = []
+    for name in OPTIONAL_BUILD_INPUTS:
+        entry = subprocess.check_output(
+            [*GIT, 'ls-tree', base, '--', name], cwd=root, text=True).strip()
+        if entry:
+            if entry.split()[1] != 'tree':
+                raise ValueError('optional C++ baseline input must be a tree: ' + name)
+            optional.append(name)
+    subprocess.run([*GIT, 'archive', '--format=tar', '-o', str(archive), base, '--', *BUILD_INPUTS, *optional],
                    cwd=root, check=True)
     extract_baseline(archive, baseline)
     archive.unlink()

@@ -137,8 +137,10 @@
     },
     "cpp": {
       "code_paths": [
-        "server/src"
+        "server/src",
+        "clients/cpp"
       ],
+      "optional_code_paths": ["clients/cpp"],
       "gates": [
         "reviewer",
         "nfr",
