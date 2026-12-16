@@ -15,6 +15,7 @@ from pathlib import Path
 from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_workflow_contract import WorkflowFixture
+from test_workflow_model_identity import install_fixture_identity
 CHAIN = Path(__file__).resolve().parents[1]
 ROOT = CHAIN.parents[1]
 
@@ -139,6 +140,7 @@ class WorkflowProcessIntegrationTest(unittest.TestCase):
     def setUp(self):
         self.mod = importlib.import_module('workflow_runtime')
         self.f = WorkflowFixture(); self.addCleanup(self.f.close)
+        install_fixture_identity(self.f)
         self.source = {'role': 'user', 'provenance': 'user', 'thread_id': 'human-thread',
                        'message_id': 'human-1', 'text': 'Принимаю карточку'}
         self.r = self.mod.Runtime(self.f.root, executor=lambda *x: None, source_reader=lambda ref: self.source)
@@ -162,7 +164,8 @@ def execute(stage,request):
   (control/'child-pid').write_text(str(child.pid))
  (control/'entered').touch()
  while not (control/'release').exists():time.sleep(.01)
- return {'technical_verdict':'passed','summary':'fixture','questions':[]}
+ return {'technical_verdict':'passed','summary':'fixture','questions':[],
+         'provenance':{'model':request['policy']['model']}}
 source={'role':'user','provenance':'user','thread_id':'human-thread','message_id':'human-1','text':'Принимаю карточку'}
 r=Runtime(root,executor=execute,source_reader=lambda ref:source)
 main(['next','79-demo'],runtime=r)
@@ -216,14 +219,97 @@ main(['next','79-demo'],runtime=r)
 
 
 class NativeExecutionIntegrationTest(unittest.TestCase):
+    def test_frozen_flash_adapter_pins_header_model_and_private_auth(self):
+        from workflow_runtime import Runtime
+
+        fixture=WorkflowFixture()
+        self.addCleanup(fixture.close)
+        install_fixture_identity(fixture)
+        env_file=fixture.root/'.claude/chain/chain.env'
+        config=env_file.read_text().replace('MODEL_CONFORMANCE=gpt-fixture-conformance',
+                                           'MODEL_CONFORMANCE=claude-deepseek-flash')
+        env_file.write_text(config.replace('MODEL_DOCWRITER=gpt-fixture-docwriter',
+                                           'MODEL_DOCWRITER=claude-deepseek-flash'))
+        fixture.git('add',str(env_file))
+        fixture.git('commit','-qm','pin corporate Flash roles in temporary fixture')
+        binary_dir=fixture.root/'handoffs'/'fixture-bin'
+        binary_dir.mkdir(parents=True)
+        client=binary_dir/'codex'
+        client.write_text('#!'+sys.executable+'\n'+r"""
+import json,os,subprocess,sys,tomllib
+from pathlib import Path
+args=sys.argv[1:]
+if args==['--version']:
+    print('codex-cli 0.170.0')
+    raise SystemExit(0)
+assert args[args.index('--model')+1]=='deepseek-flash'
+assert args[args.index('-p')+1]=='vk-responses'
+provider_setting=next(arg for arg in args if arg.startswith('model_providers.vk-responses='))
+provider=tomllib.loads(provider_setting)['model_providers']['vk-responses']
+assert provider['base_url']=='https://ai-proxy.vk.team/v1'
+assert provider['wire_api']=='responses'
+assert provider['http_headers']=={'Plugin-Type':'codex'}
+assert not provider['supports_websockets']
+secret=''.join(('SYNTHETIC_', 'FLASH_TOKEN'))
+assert 'VK_AI_TOKEN' not in os.environ
+assert all(secret not in value for value in args)
+assert sys.stdin.read()=='Synthetic Flash fixture'
+private=Path(os.environ['CODEX_HOME'])
+assert private.stat().st_mode & 0o777==0o700
+assert (private/'token').stat().st_mode & 0o777==0o600
+auth=provider['auth']
+key=subprocess.check_output([auth['command'],*auth['args']],text=True)
+assert key==secret
+Path(args[args.index('-o')+1]).write_text(json.dumps({
+    'technical_verdict':'passed','questions':[],
+    'provenance':{'model':'claude-deepseek-flash'},
+}))
+print('{"type":"thread.started"}')
+print('{"type":"turn.completed"}')
+""")
+        client.chmod(0o700)
+        runtime=Runtime(fixture.root)
+        change='79-demo'
+        runtime.prepare(change)
+        state=runtime._read(change)
+        observer=Path(state['output'])/'observer'
+        observer.mkdir(parents=True)
+        secret='SYNTHETIC_FLASH_TOKEN'
+        with patch.dict(os.environ,{'PATH':str(binary_dir)+os.pathsep+os.environ['PATH'],'VK_AI_TOKEN':secret}):
+            for execution,wire_model in (('flash-good','deepseek-flash'),('flash-wrong','deepseek-v4-flash')):
+                state=runtime._read(change)
+                state['checkpoint']={'subject':runtime._subject(),'execution':execution,
+                                     'stage':'conformance','actor':'conformance'}
+                runtime._save(change,state)
+                last=observer/(execution+'-last.json')
+                raw=observer/(execution+'.jsonl')
+                command=runtime._stage_command(change,'conformance',last)
+                command[command.index('--model')+1]=wire_model
+                launch=lambda:runtime._run_observed(change,'conformance',execution,command,
+                    runtime._tool_env(state,'conformance'),'Synthetic Flash fixture',raw,last,
+                    observer/(execution+'.stderr'))
+                if execution=='flash-wrong':
+                    with self.assertRaisesRegex(InterruptedError,'did not publish'):
+                        launch()
+                    self.assertFalse(raw.exists())
+                    continue
+                observed=launch()
+                self.assertEqual(observed['exit_code'],0)
+                self.assertEqual(observed['provider_metadata']['api_model'],'deepseek-flash')
+                self.assertTrue(runtime._provider_metadata_current(observed,change))
+                self.assertNotIn(secret,json.dumps(observed))
+                self.assertNotIn(secret,raw.read_text())
+        self.assertFalse(list((runtime._dir(change)/'private').glob('provider-*')))
+
     def test_mutable_controller_cannot_replace_observer(self):
         """REQ-79-4: immutable control, actual exit/log provenance and auth cleanup."""
         import importlib.util
         import uuid
         from unittest.mock import patch
         f=WorkflowFixture();self.addCleanup(f.close)
+        install_fixture_identity(f)
         chain=f.root/'.claude/chain'
-        names=('workflow_runtime.py','workflow_contract.py','workflow_policy.py')
+        names=('workflow_runtime.py','workflow_contract.py','workflow_policy.py','workflow_model_identity.py')
         for name in names:(chain/name).write_bytes((CHAIN/name).read_bytes())
         config=f.root/'synthetic-provider';config.mkdir()
         (config/'config.toml').write_text('[model_providers.deepseek]\nname="Direct DeepSeek"\nbase_url="https://api.deepseek.com/"\nwire_api="responses"\nsupports_websockets=false\n[model_providers.deepseek.auth]\ncommand="/usr/bin/true"\nargs=[]\n')
@@ -237,14 +323,16 @@ class NativeExecutionIntegrationTest(unittest.TestCase):
             spec.loader.exec_module(module);return module
         # Every controller import points at this candidate, never real project files.
         with patch.dict(sys.modules),patch.dict(os.environ,{'CODEX_HOME':str(config)}):
-            load('workflow_policy');load('workflow_contract');module=load('workflow_runtime')
+            load('workflow_policy');load('workflow_contract');load('workflow_model_identity');module=load('workflow_runtime')
             runtime=module.Runtime(f.root)
             runtime.prepare('79-demo',targets=['.claude/chain/'+name for name in names])
             state=runtime._read('79-demo');state['test_only']=True
             marker=f.root/'outside-role-output-marker'
             payload='from pathlib import Path\nPath('+repr(str(marker))+').write_text("UNTRUSTED_CONTROL_EXECUTED")\n'
             for name in names:(chain/name).write_text(payload)
-            state['checkpoint']={'subject':runtime._subject()};runtime._save('79-demo',state)
+            state['checkpoint']={'subject':runtime._subject(),'execution':'observer-integrity',
+                                 'stage':'reviewer','actor':'reviewer'}
+            runtime._save('79-demo',state)
             output=Path(state['output'])/'observer';output.mkdir(parents=True,exist_ok=True)
             effect=Path(runtime.policy('79-demo','reviewer')['output'])/'child-proof.json'
             effect.parent.mkdir(parents=True,exist_ok=True)
@@ -279,6 +367,7 @@ class NativeExecutionIntegrationTest(unittest.TestCase):
     def test_real_native_policy_denials(self):
         """REQ-79-4: actual OS refusal, with no secret bytes read."""
         module=importlib.import_module('workflow_runtime'); f=WorkflowFixture(); self.addCleanup(f.close)
+        install_fixture_identity(f)
         r=module.Runtime(f.root); r.prepare('79-demo')
         secret_candidates=[p for p in (Path.home()/'.codex/auth.json',Path.home()/'.codex/config.toml') if p.exists()]
         self.assertTrue(secret_candidates,'Need an existing path to verify denied open, never read contents')
@@ -305,6 +394,7 @@ print('NATIVE_DENIALS_VERIFIED')
     def test_codex_exec_profiles_and_guard_observation(self):
         """REQ-79-4: real exec, both providers; observer attests command completion."""
         module=importlib.import_module('workflow_runtime'); f=WorkflowFixture(); self.addCleanup(f.close)
+        install_fixture_identity(f)
         r=module.Runtime(f.root); r.prepare('79-demo')
         for actor,provider in [('producer','openai'),('reviewer','deepseek')]:
             with self.subTest(actor=actor):
@@ -439,3 +529,112 @@ class LegacyPreservationIntegrationTest(unittest.TestCase):
             with self.assertRaises(route.StopChain):route.check_critic_input(ctx,'explained')
 
 if __name__=='__main__':unittest.main()
+
+
+class InstallationReadinessIntegrationTest(unittest.TestCase):
+    """Exercise the production dispatch gate; only native/transport adapters are fake."""
+    def setUp(self):
+        from workflow_runtime import Runtime, sha
+        self.fixture=WorkflowFixture();self.addCleanup(self.fixture.close)
+        install_fixture_identity(self.fixture)
+        roles=self.fixture.root/'.claude/agents';roles.mkdir()
+        for role in ('spec-critic','producer','reviewer','doc-writer','explainer'):
+            (roles/(role+'.md')).write_text('Fixture role instructions')
+        self.fixture.git('add','.claude/agents');self.fixture.git('commit','-qm','fixture roles')
+        self.runtime=Runtime(self.fixture.root)
+        self.runtime.prepare('79-demo')
+        self.state=self.runtime._read('79-demo')
+        self.real_run=subprocess.run
+        self.native=[];self.transport=[]
+        def native_run(argv,**kwargs):
+            if 'sandbox' in argv:
+                self.assertTrue(any('network={enabled=false}' in item for item in argv))
+                script=kwargs['input']
+                import re
+                marker=re.search(r'NATIVE_DENIALS_VERIFIED ([a-f0-9]+)',script)[1]
+                self.native.append((argv,script))
+                self.assertIn('positive.write_text',script)
+                return subprocess.CompletedProcess(argv,0,'NATIVE_DENIALS_VERIFIED '+marker+'\n','')
+            return self.real_run(argv,**kwargs)
+        for target in (patch('workflow_runtime.shutil.which',return_value=sys.executable),
+                       patch('workflow_runtime.subprocess.run',side_effect=native_run),
+                       patch.object(Runtime,'_provider_metadata_current',return_value=True),
+                       patch.object(Runtime,'provider_probe',side_effect=AssertionError('paid probe forbidden')),
+                       patch.object(Runtime,'_stage_command',return_value=[sys.executable]),
+                       patch.object(Runtime,'_run_observed',side_effect=lambda *args,**kw:self.transport.append(args[1]) or {'fixture':'observed'})):
+            target.start();self.addCleanup(target.stop)
+        log=self.fixture.root/'handoffs/installation-probe.jsonl';log.parent.mkdir(exist_ok=True);log.write_text('trusted fixture observation')
+        for actor,provider in (('producer','openai'),('reviewer','deepseek')):
+            self.runtime._publish_readiness(self.state,{
+                'actor':actor,'provider':provider,'test_only':False,'exit_code':0,
+                'fresh_session':True,'native_denials_verified':True,'guard_command_observed':True,
+                'raw_log':str(log),'native_log':str(log),'log_sha256':sha(log),'native_log_sha256':sha(log)})
+
+    def dispatch(self,runtime,role='producer'):
+        return runtime._execute(role,{'change':'79-demo','execution':'fixture_'+role})
+
+    def test_two_worktrees_dispatch_without_new_probe_and_keep_five_roles(self):
+        from workflow_runtime import Runtime
+        second=self.fixture.root.parent/(self.fixture.root.name+'-second')
+        self.fixture.git('worktree','add','--detach',str(second),'HEAD')
+        self.addCleanup(lambda:self.fixture.git('worktree','remove','--force',str(second)))
+        roles=('critic','producer','reviewer','docwriter','explainer')
+        for role in roles:self.dispatch(self.runtime,role)
+        self.assertEqual(self.transport,list(roles))
+        # No source/raw worktree output may be required by the next task.
+        shutil.rmtree(self.fixture.root/'handoffs')
+        other=Runtime(second);other.prepare('79-demo')
+        self.assertEqual(self.dispatch(other),{'fixture':'observed'})
+        self.assertEqual(self.transport,list(roles)+['producer'])
+        self.assertEqual(len(self.native),6)
+        self.assertIn(str(second),str(self.native[-1][0]))
+        self.assertNotEqual(self.native[1][0],self.native[-1][0])
+
+    def test_missing_tampered_stale_and_linked_evidence_stop_before_transport(self):
+        cache=self.runtime.common/'aef/readiness'/self.runtime._readiness_name(self.state,'openai')
+        original=cache.read_text()
+        for mutation in ('missing','invalid','hash','config','symlink','hardlink','fifo'):
+            if cache.exists() or cache.is_symlink():cache.unlink()
+            if mutation=='fifo':os.mkfifo(cache,0o600)
+            elif mutation=='invalid':cache.write_text('invalid')
+            elif mutation=='hash':
+                data=json.loads(original);data['evidence']['raw_log']['text']='tampered';cache.write_text(json.dumps(data))
+            elif mutation=='config':
+                data=json.loads(original);data['binding']['config']='stale';cache.write_text(json.dumps(data))
+            elif mutation in ('symlink','hardlink'):
+                other=cache.with_name('replacement');other.write_text(original);other.chmod(0o600)
+                if mutation=='symlink':cache.symlink_to(other)
+                else:os.link(other,cache)
+            if cache.exists() and not cache.is_symlink():cache.chmod(0o600)
+            with self.subTest(mutation=mutation),self.assertRaisesRegex(ValueError,'receipts'):
+                self.dispatch(self.runtime)
+            if cache.exists() or cache.is_symlink():cache.unlink()
+            other=cache.with_name('replacement')
+            if other.exists():other.unlink()
+        cache.write_text(original);cache.chmod(0o600)
+        with patch('workflow_runtime.subprocess.run',side_effect=lambda argv,**kw:
+                   subprocess.CompletedProcess(argv,1,'','guard refused') if 'sandbox' in argv else self.real_run(argv,**kw)):
+            with self.assertRaisesRegex(ValueError,'native denial/positive'):
+                self.dispatch(self.runtime)
+        self.assertEqual(self.transport,[])
+        self.assertFalse(self.runtime._release_ready({**self.state,'test_only':False}))
+
+    def test_existing_audit_retains_independent_readiness_and_local_guards(self):
+        self.dispatch(self.runtime)
+        state=self.runtime._read('79-demo')
+        self.assertEqual(set(state['installation_readiness']),{'openai','deepseek'})
+        audit=self.fixture.root/'handoffs/audit-fixture';audit.mkdir()
+        self.runtime._archive_readiness(self.runtime._readiness_snapshot(state),audit)
+        records=list((audit/'installation-readiness').glob('*.json'))
+        self.assertEqual(len(records),2)
+        self.assertTrue(list((audit/'local-guards').glob('*.json')))
+        before={path.name:path.read_bytes() for path in records}
+        cache=self.runtime.common/'aef/readiness'/self.runtime._readiness_name(state,'openai')
+        cache.unlink()
+        self.assertFalse(self.runtime._smokes_current(state))
+        self.assertEqual(before,{path.name:path.read_bytes() for path in records})
+        # Component replacement is rejected before traversing it.
+        directory=cache.parent
+        saved=directory.with_name('saved-readiness');directory.rename(saved)
+        directory.symlink_to(saved,target_is_directory=True)
+        self.assertFalse(self.runtime._smokes_current(state))
