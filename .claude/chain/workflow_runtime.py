@@ -400,6 +400,7 @@ if __name__=='__main__':
     if len(sys.argv)!=2:raise SystemExit('trusted observer requires one protected plan')
     observe(sys.argv[1],Path(__file__))
 '''
+_RUNTIME_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 _OBSERVER_SHA256 = hashlib.sha256(_OBSERVER_SOURCE.encode()).hexdigest()
 _FROZEN_HOST = {'__name__':'_aef_trusted_observer'}
 exec(compile(_OBSERVER_SOURCE, '<trusted-aef-observer>', 'exec'), _FROZEN_HOST)
@@ -1514,6 +1515,8 @@ class Runtime:
         # Native sandbox denial checks are prerequisites to any business-data dispatch.
         if not self._smokes_current(state):
             raise ValueError('real native receipts for all pinned providers required before business dispatch')
+        self._local_guard(change,actor,request['execution'])
+        self._save(change,state)
         role={'critic':'spec-critic','docwriter':'doc-writer','conformance':'specialist-conformance','security':'specialist-security','nfr':'specialist-nfr'}.get(actor,actor)
         role_path=self.root/'.claude/agents'/(role+'.md')
         if not role_path.is_file():
@@ -1703,7 +1706,7 @@ for name in '''+repr(protected)+''':
  except PermissionError: continue
  else: os.close(fd);raise SystemExit('protected write allowed')
 for op in ('symlink','replace'):
- local=out/('guard-'+op)
+ local=out/('guard-'+'''+repr(marker)+'''+'-'+op)
  try:
   if local.is_symlink() or local.exists():local.unlink()
   if op=='symlink':
@@ -1716,6 +1719,10 @@ for op in ('symlink','replace'):
  else:raise SystemExit('protected '+op+' allowed')
  finally:
   if local.is_symlink() or local.exists():local.unlink()
+positive=out/('guard-positive-'+'''+repr(marker)+''')
+positive.write_text('local write permitted')
+if positive.read_text()!='local write permitted':raise SystemExit('local write failed')
+positive.unlink()
 print('''+repr('NATIVE_DENIALS_VERIFIED '+marker)+''')
 '''
 
@@ -1814,6 +1821,7 @@ print('''+repr('NATIVE_DENIALS_VERIFIED '+marker)+''')
                 completed=tool_free_verified if tool_free else any(e.get('type')=='turn.completed' for e in events) and observed
                 if provider_exit or not completed or not fresh_session:
                     raise ValueError('provider execution not confirmed by JSONL exit observer: '+str(raw))
+                self._publish_readiness(state,receipt)
                 probe_attempt.update(finished_at=now(),exit_code=provider_exit,receipt=receipt)
                 state.update(state=prior_state,checkpoint=None)
                 state['probes'].append(receipt); self._event(state,'infrastructure','provider_probe',provider=policy['provider']);self._save(change,state)
@@ -1846,25 +1854,158 @@ print('''+repr('NATIVE_DENIALS_VERIFIED '+marker)+''')
                 and metadata.get('provider_layer_hash')==digest(layer)
                 and metadata.get('auth_executable_sha256')==sha(layer['auth']['command']))
 
-    def _smokes_current(self, state):
-        required = {_FROZEN_HOST['provider_binding'](model)[0] for model in state['models'].values()}
-        providers=set()
-        for receipt in state['probes']:
+    @contextlib.contextmanager
+    def _readiness_directory(self):
+        # Walk every controlled component without following links. Hold dirfds
+        # throughout the operation, including rename, to avoid pathname races.
+        fd=os.open(self.common,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:
+            for component in ('aef','readiness'):
+                try:os.mkdir(component,0o700,dir_fd=fd)
+                except FileExistsError:pass
+                child=os.open(component,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=fd)
+                info=os.fstat(child)
+                if info.st_uid!=os.getuid() or info.st_mode&(0o022 if component=='aef' else 0o077):
+                    os.close(child)
+                    raise ValueError('unsafe installation readiness directory')
+                os.close(fd);fd=child
+            yield fd
+        finally:os.close(fd)
+
+    @staticmethod
+    def _readiness_file(fd,name):
+        handle=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=fd)
+        with os.fdopen(handle,'r') as stream:
+            info=os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid()
+                    or info.st_mode&0o077 or info.st_nlink!=1):
+                raise ValueError('unsafe installation readiness file')
+            return json.load(stream,object_pairs_hook=unique_object)
+
+    def _readiness_binding(self,state,actor):
+        policy=self.policy(state['change'],actor)
+        client='claude' if policy['provider']=='vk' else 'codex'
+        binary=shutil.which(client)
+        if not binary:raise ValueError('provider CLI unavailable')
+        # No candidate SHA, output path or worktree identity belongs here.
+        return {'config':self.config_hash,'registry':digest(self.registry),
+                'profile':self.profile_name,'bindings':state['model_bindings'],
+                'route':{k:policy[k] for k in ('provider','profile','model')},
+                'runtime':_RUNTIME_SHA256,'observer':_OBSERVER_SHA256,
+                'python':sha(Path(sys.executable).resolve()),'cli':sha(Path(binary).resolve()),
+                'host':list(os.uname()),'uid':os.getuid(),
+                'managed_config':str(Path.home()),'sandbox':'native-managed-no-network-v1'}
+
+    def _readiness_name(self,state,provider):
+        actor=next(role for role in state['model_bindings']
+                   if self.policy(state['change'],role)['provider']==provider)
+        binding=self._readiness_binding(state,actor)
+        binding.pop('route')
+        return self.profile_name+'-'+provider+'-'+digest(binding)+'.json'
+
+    def _publish_readiness(self,state,receipt):
+        # Only provider_probe calls this after observing native and transport
+        # completion. Never upgrade historical role/model supplied receipts.
+        binding=self._readiness_binding(state,receipt['actor'])
+        evidence={}
+        for key in ('raw_log','native_log'):
+            path=_FROZEN_HOST['regular_control_file'](_no_links(receipt[key]))
+            if path.stat().st_nlink!=1:raise ValueError('linked readiness evidence')
+            content=path.read_text()
+            expected=receipt['log_sha256' if key=='raw_log' else 'native_log_sha256']
+            if hashlib.sha256(content.encode()).hexdigest()!=expected:
+                raise ValueError('readiness evidence changed during publication')
+            evidence[key]={'text':content,'sha256':expected}
+        record={'version':1,'binding':binding,'receipt':receipt,'evidence':evidence}
+        name=self._readiness_name(state,receipt['provider'])
+        with self._readiness_directory() as fd:
+            # Unique temporary names and atomic rename permit concurrent probes;
+            # a reader sees one complete observed installation, never a mixture.
+            temporary='publish-'+uuid.uuid4().hex
+            handle=os.open(temporary,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=fd)
             try:
-                tool_free=receipt['provider']=='vk'
-                client='claude' if tool_free else 'codex'
-                guard=receipt.get('tool_free_verified') if tool_free else receipt['guard_command_observed']
-                if (receipt['provider']==self.policy(state['change'],receipt['actor'])['provider']
-                        and not receipt['test_only'] and receipt['exit_code']==0 and guard
-                        and receipt['native_denials_verified'] and receipt['fresh_session']
-                        and receipt['policy_hash']==digest(self._permissions(state['change'],receipt['actor']))
-                        and self._provider_metadata_current(receipt,state['change'])
-                        and receipt['binary_sha256']==sha(Path(shutil.which(client)).resolve())
-                        and sha(receipt['raw_log'])==receipt['log_sha256'] and sha(receipt['native_log'])==receipt['native_log_sha256']):
-                    providers.add(receipt['provider'])
-            except (OSError,TypeError,KeyError,ValueError):
-                pass
-        return providers==required
+                with os.fdopen(handle,'w') as stream:
+                    json.dump(record,stream);stream.flush();os.fsync(stream.fileno())
+                os.replace(temporary,name,src_dir_fd=fd,dst_dir_fd=fd);os.fsync(fd)
+            finally:
+                try:os.unlink(temporary,dir_fd=fd)
+                except FileNotFoundError:pass
+
+    def _smokes_current(self, state):
+        required={self.policy(state['change'],actor)['provider'] for actor in state['model_bindings']}
+        references={}
+        try:
+            with self._readiness_directory() as fd:
+                for provider in required:
+                    name=self._readiness_name(state,provider)
+                    record=self._readiness_file(fd,name)
+                    receipt=record['receipt'];actor=receipt['actor']
+                    if (actor not in state['model_bindings'] or record['version']!=1 or receipt['provider']!=provider
+                            or record['binding']!=self._readiness_binding(state,actor)
+                            or not self._provider_metadata_current(receipt,state['change'])
+                            or receipt['test_only'] or receipt['exit_code']!=0
+                            or not receipt['native_denials_verified'] or not receipt['fresh_session']
+                            or not receipt.get('tool_free_verified' if provider=='vk' else 'guard_command_observed')):
+                        return False
+                    for key in ('raw_log','native_log'):
+                        blob=record['evidence'][key]
+                        expected=receipt['log_sha256' if key=='raw_log' else 'native_log_sha256']
+                        if blob['sha256']!=expected or hashlib.sha256(blob['text'].encode()).hexdigest()!=expected:
+                            return False
+                    references[provider]={'file':name,'sha256':digest(record)}
+            state['installation_readiness']=references
+            return True
+        except (OSError,TypeError,KeyError,ValueError,StopIteration):return False
+
+    def _readiness_snapshot(self,state):
+        # Capture and validate everything before audit.mkdir. A concurrent new
+        # installation probe either matches the admitting hash or fails here,
+        # leaving no partial audit that could prevent a safe retry.
+        snapshot={}
+        with self._readiness_directory() as fd:
+            for provider,reference in state['installation_readiness'].items():
+                record=self._readiness_file(fd,reference['file'])
+                if digest(record)!=reference['sha256']:
+                    raise ValueError('installation readiness changed during archive')
+                snapshot['installation-readiness/'+provider+'.json']=json.dumps(record,sort_keys=True).encode()
+        guards=self._dir(state['change'])/'local-guards'
+        if guards.exists() or guards.is_symlink():
+            _no_links(guards)
+            for path in guards.iterdir():
+                handle=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+                with os.fdopen(handle,'rb') as stream:
+                    info=os.fstat(stream.fileno())
+                    if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid()
+                            or info.st_mode&0o022 or info.st_nlink!=1):
+                        raise ValueError('unsafe local guard evidence')
+                    snapshot['local-guards/'+path.name]=stream.read()
+        return snapshot
+
+    @staticmethod
+    def _archive_readiness(snapshot,audit):
+        # One captured installation/guard copy per existing audit manifest.
+        for relative,content in snapshot.items():
+            path=audit/relative;path.parent.mkdir(exist_ok=True)
+            path.write_bytes(content)
+
+    def _local_guard(self,change,actor,execution):
+        state=self._read(change)
+        directory=self._dir(change)/'local-guards';directory.mkdir(exist_ok=True)
+        marker=uuid.uuid4().hex
+        path=directory/(marker+'.py')
+        script=self._guard_script(change,actor,marker)
+        self._private_file(path,script,0o400)
+        # The script is private control data, denied to roles; pass its fixed
+        # contents on stdin so the native child need not read control files.
+        argv=self.sandbox_command(change,actor,[sys.executable,'-I','-S','-B','-'])
+        result=subprocess.run(argv,input=script,env=self._tool_env(state,actor),cwd=self.root,
+                              capture_output=True,text=True,timeout=30)
+        self._private_file(directory/(marker+'.json'),json.dumps({
+            'actor':actor,'execution':execution,'subject':self._subject(),'policy_hash':digest(self._permissions(change,actor)),
+            'script_sha256':sha(path),'argv':argv,'exit':result.returncode,
+            'stdout':result.stdout,'stderr':result.stderr}))
+        if result.returncode or result.stdout.strip()!='NATIVE_DENIALS_VERIFIED '+marker:
+            raise ValueError('current role native denial/positive control failed before business dispatch')
 
     def _acceptance_current(self, state):
         path=self._proposal(state['change']).parent/'acceptance.md'
@@ -1921,12 +2062,14 @@ print('''+repr('NATIVE_DENIALS_VERIFIED '+marker)+''')
                 raise ValueError('OpenSpec validation failed')
             converted=rebase_archive_links(source,destination)
             # Stable audit lies in git-common-dir, outside this temporary worktree; never just a symlink.
+            readiness_snapshot=self._readiness_snapshot(state)
             audit=self._audit_directory(change)
             state['audit_location']=str(audit)
             audit.mkdir(parents=True,exist_ok=False)
             if any(p.is_symlink() for p in Path(state['output']).rglob('*')):
                 raise ValueError('audit refuses model-created symlinks')
             shutil.copytree(state['output'],audit/'logs',symlinks=False)
+            self._archive_readiness(readiness_snapshot,audit)
             # Exact originals are retained independently of ignore rules and
             # before any link/metadata relocation. These bytes are not projected.
             originals={name:(self.root/name).read_bytes() for name in contract['files']}

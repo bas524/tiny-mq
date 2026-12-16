@@ -529,3 +529,112 @@ class LegacyPreservationIntegrationTest(unittest.TestCase):
             with self.assertRaises(route.StopChain):route.check_critic_input(ctx,'explained')
 
 if __name__=='__main__':unittest.main()
+
+
+class InstallationReadinessIntegrationTest(unittest.TestCase):
+    """Exercise the production dispatch gate; only native/transport adapters are fake."""
+    def setUp(self):
+        from workflow_runtime import Runtime, sha
+        self.fixture=WorkflowFixture();self.addCleanup(self.fixture.close)
+        install_fixture_identity(self.fixture)
+        roles=self.fixture.root/'.claude/agents';roles.mkdir()
+        for role in ('spec-critic','producer','reviewer','doc-writer','explainer'):
+            (roles/(role+'.md')).write_text('Fixture role instructions')
+        self.fixture.git('add','.claude/agents');self.fixture.git('commit','-qm','fixture roles')
+        self.runtime=Runtime(self.fixture.root)
+        self.runtime.prepare('79-demo')
+        self.state=self.runtime._read('79-demo')
+        self.real_run=subprocess.run
+        self.native=[];self.transport=[]
+        def native_run(argv,**kwargs):
+            if 'sandbox' in argv:
+                self.assertTrue(any('network={enabled=false}' in item for item in argv))
+                script=kwargs['input']
+                import re
+                marker=re.search(r'NATIVE_DENIALS_VERIFIED ([a-f0-9]+)',script)[1]
+                self.native.append((argv,script))
+                self.assertIn('positive.write_text',script)
+                return subprocess.CompletedProcess(argv,0,'NATIVE_DENIALS_VERIFIED '+marker+'\n','')
+            return self.real_run(argv,**kwargs)
+        for target in (patch('workflow_runtime.shutil.which',return_value=sys.executable),
+                       patch('workflow_runtime.subprocess.run',side_effect=native_run),
+                       patch.object(Runtime,'_provider_metadata_current',return_value=True),
+                       patch.object(Runtime,'provider_probe',side_effect=AssertionError('paid probe forbidden')),
+                       patch.object(Runtime,'_stage_command',return_value=[sys.executable]),
+                       patch.object(Runtime,'_run_observed',side_effect=lambda *args,**kw:self.transport.append(args[1]) or {'fixture':'observed'})):
+            target.start();self.addCleanup(target.stop)
+        log=self.fixture.root/'handoffs/installation-probe.jsonl';log.parent.mkdir(exist_ok=True);log.write_text('trusted fixture observation')
+        for actor,provider in (('producer','openai'),('reviewer','deepseek')):
+            self.runtime._publish_readiness(self.state,{
+                'actor':actor,'provider':provider,'test_only':False,'exit_code':0,
+                'fresh_session':True,'native_denials_verified':True,'guard_command_observed':True,
+                'raw_log':str(log),'native_log':str(log),'log_sha256':sha(log),'native_log_sha256':sha(log)})
+
+    def dispatch(self,runtime,role='producer'):
+        return runtime._execute(role,{'change':'79-demo','execution':'fixture_'+role})
+
+    def test_two_worktrees_dispatch_without_new_probe_and_keep_five_roles(self):
+        from workflow_runtime import Runtime
+        second=self.fixture.root.parent/(self.fixture.root.name+'-second')
+        self.fixture.git('worktree','add','--detach',str(second),'HEAD')
+        self.addCleanup(lambda:self.fixture.git('worktree','remove','--force',str(second)))
+        roles=('critic','producer','reviewer','docwriter','explainer')
+        for role in roles:self.dispatch(self.runtime,role)
+        self.assertEqual(self.transport,list(roles))
+        # No source/raw worktree output may be required by the next task.
+        shutil.rmtree(self.fixture.root/'handoffs')
+        other=Runtime(second);other.prepare('79-demo')
+        self.assertEqual(self.dispatch(other),{'fixture':'observed'})
+        self.assertEqual(self.transport,list(roles)+['producer'])
+        self.assertEqual(len(self.native),6)
+        self.assertIn(str(second),str(self.native[-1][0]))
+        self.assertNotEqual(self.native[1][0],self.native[-1][0])
+
+    def test_missing_tampered_stale_and_linked_evidence_stop_before_transport(self):
+        cache=self.runtime.common/'aef/readiness'/self.runtime._readiness_name(self.state,'openai')
+        original=cache.read_text()
+        for mutation in ('missing','invalid','hash','config','symlink','hardlink','fifo'):
+            if cache.exists() or cache.is_symlink():cache.unlink()
+            if mutation=='fifo':os.mkfifo(cache,0o600)
+            elif mutation=='invalid':cache.write_text('invalid')
+            elif mutation=='hash':
+                data=json.loads(original);data['evidence']['raw_log']['text']='tampered';cache.write_text(json.dumps(data))
+            elif mutation=='config':
+                data=json.loads(original);data['binding']['config']='stale';cache.write_text(json.dumps(data))
+            elif mutation in ('symlink','hardlink'):
+                other=cache.with_name('replacement');other.write_text(original);other.chmod(0o600)
+                if mutation=='symlink':cache.symlink_to(other)
+                else:os.link(other,cache)
+            if cache.exists() and not cache.is_symlink():cache.chmod(0o600)
+            with self.subTest(mutation=mutation),self.assertRaisesRegex(ValueError,'receipts'):
+                self.dispatch(self.runtime)
+            if cache.exists() or cache.is_symlink():cache.unlink()
+            other=cache.with_name('replacement')
+            if other.exists():other.unlink()
+        cache.write_text(original);cache.chmod(0o600)
+        with patch('workflow_runtime.subprocess.run',side_effect=lambda argv,**kw:
+                   subprocess.CompletedProcess(argv,1,'','guard refused') if 'sandbox' in argv else self.real_run(argv,**kw)):
+            with self.assertRaisesRegex(ValueError,'native denial/positive'):
+                self.dispatch(self.runtime)
+        self.assertEqual(self.transport,[])
+        self.assertFalse(self.runtime._release_ready({**self.state,'test_only':False}))
+
+    def test_existing_audit_retains_independent_readiness_and_local_guards(self):
+        self.dispatch(self.runtime)
+        state=self.runtime._read('79-demo')
+        self.assertEqual(set(state['installation_readiness']),{'openai','deepseek'})
+        audit=self.fixture.root/'handoffs/audit-fixture';audit.mkdir()
+        self.runtime._archive_readiness(self.runtime._readiness_snapshot(state),audit)
+        records=list((audit/'installation-readiness').glob('*.json'))
+        self.assertEqual(len(records),2)
+        self.assertTrue(list((audit/'local-guards').glob('*.json')))
+        before={path.name:path.read_bytes() for path in records}
+        cache=self.runtime.common/'aef/readiness'/self.runtime._readiness_name(state,'openai')
+        cache.unlink()
+        self.assertFalse(self.runtime._smokes_current(state))
+        self.assertEqual(before,{path.name:path.read_bytes() for path in records})
+        # Component replacement is rejected before traversing it.
+        directory=cache.parent
+        saved=directory.with_name('saved-readiness');directory.rename(saved)
+        directory.symlink_to(saved,target_is_directory=True)
+        self.assertFalse(self.runtime._smokes_current(state))

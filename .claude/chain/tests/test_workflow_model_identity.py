@@ -168,6 +168,7 @@ class ModelExecutionTest(unittest.TestCase):
 
         with (patch.object(self.runtime,'_run_observed',side_effect=observe) as launch,
               patch.object(self.runtime,'_smokes_current',return_value=True),
+              patch.object(self.runtime, '_local_guard'),
               patch.object(self.runtime,'_codex_command',return_value=[sys.executable])):
             return self.runtime.next(CHANGE),launch.call_count
 
@@ -326,27 +327,52 @@ class ModelBudgetTest(unittest.TestCase):
         fixture.git('commit', '-qm', 'pin five-role budget fixture')
         source={'role':'user','provenance':'user','message_id':'fixture-owner',
                 'thread_id':'fixture-thread','text':'Fixture owner decision'}
+        roles=fixture.root/'.claude/agents';roles.mkdir()
+        for role in ('spec-critic','producer','reviewer','doc-writer','explainer'):
+            (roles/(role+'.md')).write_text('Fixture role instructions')
+        fixture.git('add','.claude/agents');fixture.git('commit','-qm','fixture role instructions')
         calls=[]
+        runtime=Runtime(fixture.root,source_reader=lambda ref:source,
+                        check_runner=lambda argv,**kwargs:real_run(argv,capture_output=True,text=True,**kwargs))
+        real_run=subprocess.run
 
-        def execute(role,request):
-            calls.append(role)
-            return {'technical_verdict':'passed','exit_code':0,'questions':[],
-                    'provenance':{'model':request['policy']['model']}}
+        def observe(change,actor,execution,command,env,prompt,raw,last,stderr):
+            calls.append(actor)
+            return observed_fixture(runtime,change,actor,execution,command,prompt,raw,last,stderr,
+                                    {'technical_verdict':'passed','questions':[],
+                                     'provenance':{'model':runtime.policy(change,actor)['model']}})
 
-        runtime=Runtime(fixture.root,executor=execute,source_reader=lambda ref:source,
-                        check_runner=lambda argv,**kwargs:subprocess.run(argv,capture_output=True,text=True,**kwargs))
-        runtime.model_check()
-        runtime.prepare(CHANGE)
-        runtime.verify(CHANGE)
-        self.assertEqual(calls,[])
-        for kind in ('business','architecture'):
-            card=runtime.status(CHANGE)['pending_decision']
-            self.assertEqual(card['kind'],kind)
-            runtime.record_decision(CHANGE,{'kind':kind,'subject':card['subject'],'owner':'Owner',
-                                            'source':{**source,'quote':source['text']}})
-            runtime.next(CHANGE)
-        self.assertEqual(runtime.status(CHANGE)['pending_decision']['kind'],'acceptance')
-        runtime.verify(CHANGE)
-        runtime.model_check()
+        def native_run(argv,**kwargs):
+            if 'sandbox' not in argv:return real_run(argv,**kwargs)
+            import re
+            marker=re.search(r'NATIVE_DENIALS_VERIFIED ([a-f0-9]+)',kwargs['input'])[1]
+            return subprocess.CompletedProcess(argv,0,'NATIVE_DENIALS_VERIFIED '+marker+'\n','')
+
+        with (patch('workflow_runtime.shutil.which',return_value=sys.executable),
+              patch('workflow_runtime.subprocess.run',side_effect=native_run),
+              patch.object(runtime,'_provider_metadata_current',return_value=True),
+              patch.object(runtime,'provider_probe',side_effect=AssertionError('extra paid call forbidden')),
+              patch.object(runtime,'_stage_command',return_value=[sys.executable]),
+              patch.object(runtime,'_run_observed',side_effect=observe)):
+            runtime.model_check()
+            runtime.prepare(CHANGE)
+            state=runtime._read(CHANGE)
+            log=fixture.root/'handoffs/installation-probe';log.write_text('fixture observed installation')
+            for actor,provider in (('producer','openai'),('reviewer','deepseek')):
+                runtime._publish_readiness(state,{
+                    'actor':actor,'provider':provider,'test_only':False,'exit_code':0,
+                    'fresh_session':True,'native_denials_verified':True,'guard_command_observed':True,
+                    'raw_log':str(log),'native_log':str(log),'log_sha256':sha(log),'native_log_sha256':sha(log)})
+            runtime.verify(CHANGE)
+            self.assertEqual(calls,[])
+            for kind in ('business','architecture'):
+                card=runtime.status(CHANGE)['pending_decision']
+                self.assertEqual(card['kind'],kind)
+                runtime.record_decision(CHANGE,{'kind':kind,'subject':card['subject'],'owner':'Owner',
+                                                'source':{**source,'quote':source['text']}})
+                runtime.next(CHANGE)
+            self.assertEqual(runtime.status(CHANGE)['pending_decision']['kind'],'acceptance')
+            runtime.verify(CHANGE)
+            runtime.model_check()
         self.assertEqual(calls,['critic','producer','reviewer','docwriter','explainer'])
         self.assertEqual(runtime.status(CHANGE)['dispatches'],5)

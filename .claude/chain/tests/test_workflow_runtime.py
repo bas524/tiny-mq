@@ -69,6 +69,7 @@ class ObservedEvidenceTest(unittest.TestCase):
         valid = case in ('valid', 'omitted')
         with (patch.object(runtime, '_run_observed', side_effect=observe) as execution,
               patch.object(runtime, '_smokes_current', return_value=True),
+              patch.object(runtime, '_local_guard'),
               patch.object(runtime, '_codex_command', return_value=[sys.executable])):
             state = runtime.next(change)
             if recover:
@@ -612,8 +613,12 @@ class WorkflowRuntimeTest(unittest.TestCase):
                     'binary_sha256': sha(sys.executable), 'raw_log': str(probe_log), 'log_sha256': sha(probe_log),
                     'native_log': str(probe_log), 'native_log_sha256': sha(probe_log),
                 })
+            # Historical task receipts cannot establish installation trust.
+            self.assertFalse(self.runtime._smokes_current(state))
+            for receipt in state['probes']:
+                self.runtime._publish_readiness(state,receipt)
             self.assertTrue(self.runtime._smokes_current(state))
-            state['probes'][-1]['provider'] = 'vk'
+            state['model_bindings']['producer']['model']='changed-binding'
             self.assertFalse(self.runtime._smokes_current(state))
 
     def test_receipt_subject_and_environment(self):
@@ -676,7 +681,7 @@ class WorkflowRuntimeTest(unittest.TestCase):
 
         # Keep real Owner decisions and acceptance checks. Supply only the
         # successful independent model/check gate that a test-only state cannot attain.
-        with patch.object(self.runtime, '_release_ready', return_value=True), patch.dict('os.environ', {'OPENSPEC_DIR': 'openspec'}):
+        with patch.object(self.runtime, '_release_ready', return_value=True), patch.object(self.runtime, '_readiness_snapshot', return_value={}), patch.dict('os.environ', {'OPENSPEC_DIR': 'openspec'}):
             approve_archive()
             state_before = self.runtime._read(self.change)
             with self.assertRaisesRegex(ValueError, 'OpenSpec validation failed'):
