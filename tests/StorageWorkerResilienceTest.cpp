@@ -5,11 +5,13 @@
 #include "ConcurrentLinearStorage.h"
 #include "Connection.h"
 #include "Exchange.h"
+#include "LogTracer.h"
 #include "Producer.h"
 #include "Session.h"
 #include "TextMessage.h"
 #include <gtest/gtest.h>
 #include <Poco/Channel.h>
+#include <Poco/ConsoleChannel.h>
 #include <Poco/Exception.h>
 #include <Poco/File.h>
 #include <Poco/Format.h>
@@ -17,8 +19,10 @@
 #include <Poco/Message.h>
 #include <Poco/Thread.h>
 #include <Poco/UUIDGenerator.h>
+#include <cstdlib>
 #include <limits>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -48,7 +52,61 @@ class CapturingChannel : public Poco::Channel {
   mutable std::mutex _mutex;
   std::vector<std::string> _messages;
 };
+
+class TraceExitFailureChannel final : public Poco::Channel {
+ public:
+  void log(const Poco::Message& msg) override {
+    if (_failed || msg.getText() == "end trace_exit_probe") {
+      _failed = true;
+      throw std::runtime_error("trace sink unavailable");
+    }
+  }
+
+  bool failed() const { return _failed; }
+
+ private:
+  bool _failed = false;
+};
+
+void exerciseTraceExitLoggingFailure() {
+  using tiny_mq::log::Trace;
+  // A separate diagnostic logger may write through the root channel.
+  auto& root = Poco::Logger::root();
+  root.setChannel(new Poco::ConsoleChannel);
+  root.setLevel(Poco::Message::PRIO_TRACE);
+
+  auto& logger = Poco::Logger::get("tiny_mq.tests.trace_exit");
+  logger.setLevel(Poco::Message::PRIO_TRACE);
+  auto* failingChannel = new TraceExitFailureChannel;
+  logger.setChannel(failingChannel);
+  {
+    const Trace trace(&logger, "trace_exit_probe");
+  }
+  ASSERT_TRUE(failingChannel->failed());
+
+  auto* capturingChannel = new CapturingChannel;
+  logger.setChannel(capturingChannel);
+  {
+    const Trace outer(&logger, "trace_after_failure");
+    const Trace disabled(nullptr, "trace_disabled");
+    const Trace inner(&logger, "trace_nested");
+  }
+  const std::vector<std::string> expected{
+      "beg trace_after_failure", ">beg trace_nested",
+      ">end trace_nested", "end trace_after_failure"};
+  EXPECT_EQ(capturingChannel->messages(), expected);
+}
 }  // namespace
+
+TEST(StorageWorkerResilienceTest, TraceExitLoggingFailure) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  ASSERT_EXIT(
+      {
+        exerciseTraceExitLoggingFailure();
+        std::_Exit(::testing::Test::HasFailure() ? EXIT_FAILURE : EXIT_SUCCESS);
+      },
+      ::testing::ExitedWithCode(EXIT_SUCCESS), "trace_exit_probe");
+}
 
 // Test plan #1: provoke a storage-operation failure in a running worker and
 // confirm the process survives — the error is logged with operation context
