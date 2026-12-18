@@ -98,6 +98,7 @@ void exerciseTraceExitLoggingFailure() {
 }
 }  // namespace
 
+// REQ-80-1
 TEST(StorageWorkerResilienceTest, TraceExitLoggingFailure) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
   ASSERT_EXIT(
