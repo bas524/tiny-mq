@@ -1,0 +1,5 @@
+schema: aef
+task_ref: openspec/changes/82-operator-local-snapshot-m28/proposal.md
+status: draft
+version: 0.7
+review_date: 2026-12-19
