@@ -6,11 +6,20 @@
 #include <Poco/Net/StreamSocket.h>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <cstdint>
+#include <string>
 #include <string_view>
 
 namespace tiny_mq {
 
 class Exchange;
+
+enum class BrokerHealth { not_started, running, stopping, stopped };
+struct OperatorQueueSnapshot {
+  BrokerHealth health;
+  std::optional<std::uint64_t> readyBacklog;
+};
 
 using WireFactory = std::function<std::unique_ptr<WireConnection>(const WireLimits&, WireTime)>;
 using WireClock = std::function<WireTime()>;
@@ -61,6 +70,7 @@ class BrokerServer final {
   std::uint16_t startLoopback();
   void notifyClockChanged();
   void stop() noexcept;
+  OperatorQueueSnapshot operatorSnapshot(const std::string& queueName) const;
 
  private:
   struct Impl;
