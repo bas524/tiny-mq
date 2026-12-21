@@ -183,3 +183,78 @@ TEST_F(ExpirationTest, testSweepFiresUnderContinuousLoad) {
     dir.remove(true);
   }
 }
+
+// REQ-85-1
+TEST_F(ExpirationTest, UnknownRecordTypeIsPreserved) {
+  const auto storageId = Poco::UUIDGenerator::defaultGenerator().createRandom();
+  linear_storage::ConcurrentLinearStorage storage(storageId, CurrentTestSuiteStorageDir());
+  storage.setSweepIntervalMicros(1'000);
+  storage.start();
+  std::vector<std::pair<Poco::UUID, std::vector<char>>> retained;
+  std::vector<Poco::UUID> expiredIds;
+  for (bool extended : {false, true}) {
+    auto append = [&](int type, bool expired) {
+      const auto id = Poco::UUIDGenerator::defaultGenerator().createRandom();
+      TextMessage message(id, "prefix type sentinel", Message::PERSISTENT);
+      message.jmsHeaders.expiration = expired ? nowMs() - 60'000 : 0;
+      if (extended) {
+        message.jmsHeaders.setCorrelationId(tiny_mq::BytesVector{0, -1});
+      }
+      const auto payload = message.toBytes();
+      EXPECT_FALSE(payload.empty());
+      EXPECT_EQ(payload.front(), extended ? 0x03 : 0x02);
+      std::vector<char> bytes{static_cast<char>(type)};
+      bytes.insert(bytes.end(), payload.begin(), payload.end());
+      storage.append(id, bytes);
+      if (expired && type <= static_cast<int>(Message::OBJECT_MESSAGE)) {
+        expiredIds.push_back(id);
+      } else {
+        retained.emplace_back(id, bytes);
+      }
+    };
+    // UNDEFINED is a valid Message::Type (and the base Message::type()).
+    for (int type = static_cast<int>(Message::UNDEFINED);
+         type <= static_cast<int>(Message::OBJECT_MESSAGE); ++type) {
+      append(type, true);
+      append(type, false);
+    }
+    for (int type : {6, 127, 255}) {
+      append(type, true);
+    }
+    append(static_cast<int>(Message::TEXT_MESSAGE), true);  // Last-write sweep barrier.
+  }
+  // Synchronize on removal of valid expired records, not elapsed sleeps or a
+  // record count that could also be reached by deleting unknown records.
+  Poco::Timestamp deadline;
+  bool expiredRemain = true;
+  while (expiredRemain && deadline.elapsed() < 2'000'000) {
+    const auto records = storage.scan();
+    expiredRemain = false;
+    for (const auto& entry : records) {
+      Poco::UUID id;
+      id.copyFrom(entry.first.header.uuid.data());
+      for (const auto& expired : expiredIds) {
+        if (id == expired) {
+          expiredRemain = true;
+        }
+      }
+    }
+  }
+  const auto remaining = storage.scan();
+  storage.stop();
+  ASSERT_FALSE(expiredRemain) << "valid expired record removal must establish a completed sweep";
+  ASSERT_EQ(remaining.size(), retained.size());
+  for (const auto& expected : retained) {
+    bool found = false;
+    for (const auto& entry : remaining) {
+      Poco::UUID id;
+      id.copyFrom(entry.first.header.uuid.data());
+      if (id == expected.first) {
+        EXPECT_FALSE(found) << "duplicate retained ID";
+        found = true;
+        EXPECT_EQ(entry.second, expected.second) << "retained record bytes changed";
+      }
+    }
+    EXPECT_TRUE(found) << "retained record ID missing: " << expected.first.toString();
+  }
+}

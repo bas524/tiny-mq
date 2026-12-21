@@ -1,0 +1,5 @@
+schema: aef
+task_ref: openspec/changes/85-expiration-prefix-type-v03/proposal.md
+status: draft
+version: 0.3
+review_date: 2026-12-21
