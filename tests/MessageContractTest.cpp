@@ -462,3 +462,46 @@ TEST_F(MessageContractTest, StorageV02Compatibility) {
   }
 }
 }  // namespace
+
+// REQ-91-1
+TEST_F(MessageContractTest, FollowUp10_plan) {
+  const auto path = CurrentTestSuiteStorageDir() + "-" + CurrentTestName;
+  RemoveTestStorageDir(path);
+  {
+    Exchange exchange(path);
+    Connection connection(exchange);
+    connection.start();
+    for (auto mode : {Session::AUTO_ACKNOWLEDGE, Session::SESSION_TRANSACTED}) {
+      SCOPED_TRACE(mode);
+      auto& session = connection.createSession(mode);
+      auto queue = session.createDestination(destination::Queue, std::to_string(mode));
+      auto producer = session.createProducer(queue);
+      auto consumer = session.createConsumer(queue);
+      for (auto persistence : {Message::NOT_PERSISTENT, Message::PERSISTENT}) {
+        SCOPED_TRACE(persistence);
+        const auto suffix = std::to_string(mode) + "-" + std::to_string(persistence);
+        const std::string correlation = "user-correlation-" + suffix;
+        const std::string replyTo = "queue://user-reply-" + suffix;
+        const std::string messageType = "UserEvent-" + suffix;
+        auto outbound = session.createTextMessage(field("text", "string"), persistence);
+        outbound.jmsHeaders.setCorrelationId(correlation);
+        outbound.jmsHeaders.replyTo = replyTo;
+        outbound.jmsHeaders.setType(messageType);
+        producer->send(outbound);
+        if (mode == Session::SESSION_TRANSACTED) {
+          session.commit();
+        }
+        auto received = consumer->recv(500000);
+        ASSERT_NE(received, nullptr);
+        EXPECT_EQ(received->jmsHeaders.getCorrelationId(), CorrelationId(correlation));
+        EXPECT_EQ(received->jmsHeaders.replyTo, replyTo);
+        EXPECT_EQ(received->jmsHeaders.type, messageType);
+        EXPECT_EQ(received->reliability, persistence);
+        if (mode == Session::SESSION_TRANSACTED) {
+          session.commit();
+        }
+      }
+    }
+  }
+  RemoveTestStorageDir(path);
+}
