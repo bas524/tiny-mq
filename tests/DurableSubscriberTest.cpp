@@ -350,3 +350,65 @@ TEST_F(DurableSubscriberTest, testAcknowledgedMessagesNotRedelivered) {
         s.unsubscribe(topic, subName);
     }
 }
+
+// REQ-90-1
+TEST_F(DurableSubscriberTest, FollowUp45_f3) {
+    const std::string subName = "sub-priority-replay";
+    const std::string clientId = "priority-replay-client";
+    const char* bodies[] = {
+        "low-first", "high-first", "middle-first",
+        "high-second", "low-second", "middle-second"
+    };
+    const int priorities[] = {2, 9, 5, 9, 2, 5};
+    const int expectedOrder[] = {1, 3, 2, 5, 0, 4};
+
+    {
+        Connection conn(*_exchange);
+        conn.setClientID(clientId);
+        conn.start();
+        Session& session = conn.createSession(Session::AcknowledgeMode::AUTO_ACKNOWLEDGE);
+        Destination::Ptr topic = session.createDestination(tiny_mq::destination::Topic, CurrentTestName);
+        ASSERT_NE(topic, nullptr);
+        Consumer::Ptr sub = session.createDurableConsumer(topic, subName);
+        ASSERT_NE(sub, nullptr);
+    }
+
+    {
+        Connection conn(*_exchange);
+        conn.start();
+        Session& session = conn.createSession(Session::AcknowledgeMode::AUTO_ACKNOWLEDGE);
+        Destination::Ptr topic = session.createDestination(tiny_mq::destination::Topic, CurrentTestName);
+        ASSERT_NE(topic, nullptr);
+        Producer::Ptr producer = session.createProducer(topic);
+        ASSERT_NE(producer, nullptr);
+        for (int i = 0; i < 6; ++i) {
+            auto message = session.createTextMessage(bodies[i], Message::PERSISTENT);
+            message.jmsHeaders.priority = priorities[i];
+            message.jmsHeaders.deliveryTime = 0;
+            message.jmsHeaders.expiration = 0;
+            producer->send(message);
+        }
+    }
+
+    _exchange.reset();
+    _exchange = std::make_unique<tiny_mq::Exchange>(CurrentTestSuiteStorageDir());
+
+    {
+        Connection conn(*_exchange);
+        conn.setClientID(clientId);
+        conn.start();
+        Session& session = conn.createSession(Session::AcknowledgeMode::AUTO_ACKNOWLEDGE);
+        Destination::Ptr topic = session.createDestination(tiny_mq::destination::Topic, CurrentTestName);
+        ASSERT_NE(topic, nullptr);
+        Consumer::Ptr sub = session.createDurableConsumer(topic, subName);
+        ASSERT_NE(sub, nullptr);
+        for (int index : expectedOrder) {
+            auto received = tryRecv(*sub, 500000);
+            ASSERT_NE(received, nullptr) << "Missing replayed message: " << bodies[index];
+            EXPECT_EQ(bodies[index], received->text());
+            EXPECT_EQ(priorities[index], received->jmsHeaders.priority);
+        }
+        EXPECT_EQ(nullptr, sub->recv(50000)) << "Replay must contain no extra or duplicate messages";
+        session.unsubscribe(topic, subName);
+    }
+}
