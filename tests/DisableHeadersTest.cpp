@@ -85,3 +85,53 @@ TEST_F(DisableHeadersTest, testDisableTimestamp) {
   EXPECT_EQ(0, in->jmsHeaders.timestamp);
   EXPECT_FALSE(in->jmsHeaders.messageId.empty());  // messageId still set
 }
+
+// REQ-93-1
+TEST_F(DisableHeadersTest, FollowUp14_plan) {
+  Connection connection(*_exchange);
+  connection.start();
+  Session &receivingSession = connection.createSession(Session::AUTO_ACKNOWLEDGE);
+
+  const bool disableIDs[] = {true, false, true, false};
+  const bool disableTimestamps[] = {true, true, false, false};
+
+  for (int transacted = 0; transacted < 2; ++transacted) {
+    Session &session = connection.createSession(
+        transacted ? Session::SESSION_TRANSACTED : Session::AUTO_ACKNOWLEDGE);
+    Destination::Ptr queue = session.createDestination(
+        tiny_mq::destination::Queue,
+        std::string(CurrentTestName) + (transacted ? "-transacted" : "-ordinary"));
+    Producer::Ptr producer = session.createProducer(queue);
+    Consumer::Ptr consumer = receivingSession.createConsumer(queue);
+
+    for (int combination = 0; combination < 4; ++combination) {
+      producer->setDisableMessageID(disableIDs[combination]);
+      producer->setDisableMessageTimestamp(disableTimestamps[combination]);
+      EXPECT_EQ(disableIDs[combination], producer->isDisableMessageID());
+      EXPECT_EQ(disableTimestamps[combination], producer->isDisableMessageTimestamp());
+
+      for (int persistent = 0; persistent < 2; ++persistent) {
+        TextMessage message = session.createTextMessage(
+            "header settings", persistent ? Message::PERSISTENT : Message::NOT_PERSISTENT);
+        producer->send(message);
+        if (transacted) {
+          session.commit();
+        }
+
+        TextMessage::Ptr received = Message::As<TextMessage>(consumer->recv());
+        ASSERT_NE(received, nullptr);
+        if (disableIDs[combination]) {
+          EXPECT_TRUE(received->jmsHeaders.messageId.empty());
+        } else {
+          EXPECT_FALSE(received->jmsHeaders.messageId.empty());
+          EXPECT_EQ(0u, received->jmsHeaders.messageId.rfind("ID:", 0));
+        }
+        if (disableTimestamps[combination]) {
+          EXPECT_EQ(0, received->jmsHeaders.timestamp);
+        } else {
+          EXPECT_GT(received->jmsHeaders.timestamp, 0);
+        }
+      }
+    }
+  }
+}
