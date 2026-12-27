@@ -263,6 +263,17 @@ void ConcurrentLinearStorage::sweepExpired() {
   for (auto& [record, prefix] : batch) {
     if (prefix.size() < kPrefixLen) continue;                          // too short to carry headers
     if (!tiny_mq::hasStorageHeaders(static_cast<uint8_t>(prefix[kMagicOffset]))) continue;
+    switch (static_cast<uint8_t>(prefix[0])) {
+      case tiny_mq::Message::UNDEFINED:
+      case tiny_mq::Message::TEXT_MESSAGE:
+      case tiny_mq::Message::STREAM_MESSAGE:
+      case tiny_mq::Message::BYTES_MESSAGE:
+      case tiny_mq::Message::MAP_MESSAGE:
+      case tiny_mq::Message::OBJECT_MESSAGE:
+        break;
+      default:
+        continue;
+    }
     int64_t expiration = 0;
     std::memcpy(&expiration, prefix.data() + kExpirationOffset, sizeof(int64_t));
     if (expiration != 0 && nowMs >= expiration) {
