@@ -1,5 +1,5 @@
 schema: aef
 task_ref: openspec/changes/80-trace-exit-resilience/proposal.md
 status: draft
-version: 0.3
-review_date: 2026-12-17
+version: 0.4
+review_date: 2026-12-28

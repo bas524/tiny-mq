@@ -1,6 +1,9 @@
 # Следующий шаг tiny-mq
 
-Класс K2. Обновлено 2026-11-19.
+Текущая очередь и статусы — в [GitHub Project](https://github.com/users/bas524/projects/2).
+[Карта покрытия](../docs/jms-spec/README.md) ведёт к актуальным изменениям OpenSpec.
+
+## Историческая запись от 2026-11-19
 
 1. Проверить редакцию [INT-01](../requirements/intents/INT-01-jakarta-messaging.md) и профиль выпуска.
 2. [SDD 70](../docs/jms-spec/70-jakarta-message-contract.md) принята на R1.

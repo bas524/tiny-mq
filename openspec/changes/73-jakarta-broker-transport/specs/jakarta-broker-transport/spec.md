@@ -13,10 +13,10 @@
 
 ID: `REQ-73-1`
 Источник: repo:docs/jms-spec/73-jakarta-broker-transport.md@537da865fbd169fff2a17f1ae7c554e35d1486b2#REQ-73-1
-Источник: repo:requirements/intents/INT-01-jakarta-messaging.md@537da865fbd169fff2a17f1ae7c554e35d1486b2#ограничения
+Источник: repo:requirements/intents/INT-01-jakarta-messaging.md@758083c567906e4b27dea6389b631b941078f254#ограничения
 Источник: repo:arch/0001-wire-protocol-protobuf.md@537da865fbd169fff2a17f1ae7c554e35d1486b2#решение
 Источник: repo:arch/0002-tcp-transport-and-framing.md@537da865fbd169fff2a17f1ae7c554e35d1486b2#решение
-Источник: repo:PROJECT.md@537da865fbd169fff2a17f1ae7c554e35d1486b2#проверенные-профили-native-runtime
+Источник: repo:PROJECT.md@a338ad788f1aed111c2709855641f47ef1f4d858#проверенные-профили-native-runtime
 
 #### Scenario: CapabilityNegotiation
 

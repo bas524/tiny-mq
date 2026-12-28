@@ -1,0 +1,5 @@
+schema: aef
+task_ref: openspec/changes/76-jakarta-ee-integration/proposal.md
+status: draft
+version: 0.1
+review_date: 2026-12-28

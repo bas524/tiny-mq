@@ -4,57 +4,42 @@
 Нормативная редакция — [Jakarta Messaging 3.1 Final Release](https://jakarta.ee/specifications/messaging/3.1/),
 включая [текст](https://jakarta.ee/specifications/messaging/3.1/jakarta-messaging-spec-3.1.html)
 и [Javadoc 3.1](https://jakarta.ee/specifications/platform/10/apidocs/jakarta/jms/package-summary.html).
-SDD 70–72 функционально приняты. REQ-72-9 остаётся открытым в [M-05](../../tasks/M-05-local-nightly-performance.md):
-технический perf rejected, Owner разрешил выпуск SDD 72 по обычному CI. SDD 73–78 описывают будущий объём. Текущее поведение проверяется по исходникам,
-[базовому аудиту](../reviews/2026-11-15-jakarta-baseline.md) и [OpenSpec](../../openspec/README.md).
+
+[Очередь и статусы GitHub](https://github.com/users/bas524/projects/2) · [Как читать и менять SDD](../../openspec/README.md#единый-контракт) · [Принятое поведение](../../openspec/README.md#возможности-по-объектной-модели-не-по-доработкам)
 
 ## Карта покрытия
 
-| Jakarta Messaging 3.1 | Обязательство tiny-mq | SDD и состояние начальной реализации |
-|---|---|---|
-| 1–2 · поддержка Java SE, API, домены, потоки и request/reply | Classic, simplified и legacy API, обе модели доставки, потоковые гарантии | [71](71-jakarta-destinations.md), [72](72-jakarta-delivery.md), [74](74-jakarta-java-se-provider.md). Локальный C++ request/reply проверен по SDD 71. Java-провайдер запланирован в SDD 74. |
-| 3 · тело, заголовки, свойства и selector | Шесть тел, преобразования, конверт на границах, стандартная грамматика, сторонние сообщения | [70](70-jakarta-message-contract.md), [72](72-jakarta-delivery.md), [74](74-jakarta-java-se-provider.md). Локальный контракт сообщений C++ и Java, включая селекторы C++, принят по SDD 70. |
-| 4 · PTP и pub/sub | Конкурирующая доставка, четыре вида подписок, temporary, browse и requestors | [71](71-jakarta-destinations.md). В локальном C++ реализованы конкурирующая выборка, четыре вида подписок, временные назначения, просмотр и request/reply. |
-| 5 · administered objects | Factory и Destination через JNDI, сериализация, конфигурация | [74](74-jakarta-java-se-provider.md). Java/JNDI отсутствуют. |
-| 6 · connection, session, порядок, ack, tx | Метаданные, auth, threading, close, recover, атомарность, отдельная XA модель | [72](72-jakarta-delivery.md), [73](73-jakarta-broker-transport.md), [74](74-jakarta-java-se-provider.md), [75](75-jakarta-xa-recovery.md). Локальная C++ доставка, lifecycle, ack/recover и атомарные локальные tx приняты по REQ-72-1…8; сеть, Java и XA — будущий объём. |
-| 7 · send | Sync/async, приоритет, TTL, delivery delay, fluent API и заголовки | [70](70-jakarta-message-contract.md), [72](72-jakarta-delivery.md), [74](74-jakarta-java-se-provider.md). Sync/async C++, CompletionListener и send-time TTL/delay приняты; commit сохраняет заголовки send. Java fluent API — будущий объём. |
-| 8 · receive | Selector, delivery gate, timeout, nonblocking, receiveBody, listener, close | [71](71-jakarta-destinations.md), [72](72-jakarta-delivery.md), [74](74-jakarta-java-se-provider.md). В C++ приняты receive/start/stop, ack, receiveChecked и сериализованные callbacks MessageListener; Java API — SDD 74. |
-| 9–10 · надёжность, наследование и ошибки | Профили delivery guarantees, запрет чужих domain методов, checked/runtime ошибки | [72](72-jakarta-delivery.md), [74](74-jakarta-java-se-provider.md), [77](77-jakarta-conformance-release.md). В C++ приняты persistent replay, retry/DLQ и локальные tx в профиле остановки процесса; Java и HA — будущий объём. |
-| 11 · application server, XA | Опциональные для standalone возможности включены в полный профиль tiny-mq | [75](75-jakarta-xa-recovery.md), [76](76-jakarta-ee-integration.md). Отсутствуют. |
-| 12 · Jakarta EE | Ограничения web/EJB, JTA и контейнерный JMSContext | [76](76-jakarta-ee-integration.md), [77](77-jakarta-conformance-release.md). Отсутствуют. |
-| 13 · Jakarta Connectors | Рекомендованный адаптер и параметры MDB входят в полный профиль tiny-mq | [76](76-jakarta-ee-integration.md), [77](77-jakarta-conformance-release.md). Отсутствуют. |
-| 14–15, приложение A | Примеры для smoke/сквозных тестов, история изменений помогает проверке миграции и 3.1 annotations | [74](74-jakarta-java-se-provider.md), [76](76-jakarta-ee-integration.md), [77](77-jakarta-conformance-release.md). |
-| §1.1.4 · проектные решения | Wire, TLS/ACL, backpressure, ops, C++ клиент, DLQ и доступность по проектным контрактам | [72](72-jakarta-delivery.md), [73](73-jakarta-broker-transport.md), [78](78-jakarta-high-availability.md). DLQ есть локально. Сетевой стек и HA отсутствуют. |
-
-Java SE и интеграция EE обеспечивают профиль Jakarta Messaging для Java. C++ и клиенты на других
-языках используют общий сетевой контракт. [SDD 73](73-jakarta-broker-transport.md) задаёт
-требования к транспорту, [SDD 77](77-jakarta-conformance-release.md) — критерии выпуска.
-TCK проверяет профиль Jakarta Messaging для Java, а сквозной обмен Java ↔ C++ проверяет
-межъязыковое взаимодействие. Матрица выпуска показывает применимость каждого нормативного пункта,
-каждого метода Javadoc и доступные возможности по клиентам.
-
-Проектные ограничения проверяются по [INT-01](../../requirements/intents/INT-01-jakarta-messaging.md#ограничения).
-SDD 77 проверяет производительность и зависимости поставки, SDD 78 — сохранность данных и
-доступность при отказе узла. Абсолютные цели производительности, RTO и SLA задаются профилями испытаний.
-
-В профиль включены XA, серверная доставка, EE-интеграция, адаптер, provider-native byte[]
-correlation ID и административное переопределение параметров send. При выпуске матрица
-отдельно указывает, какие опциональные JMSX properties поставляет провайдер. Обязательная
-поддержка group properties и JMSXDeliveryCount проверяется в SDD 70 и 72.
-
-## План реализации
-
-| SDD | Статус |
+| Раздел Jakarta Messaging 3.1 или расширение проекта | Принятые факты и открытые изменения |
 |---|---|
-| [70](70-jakarta-message-contract.md) | ✅ done. Реализован локальный контракт сообщений. `MessageContractTest.CrossLanguageEnvelope`. [Бриф приёмки](../reviews/70-jakarta-message-contract.brief.md) |
-| [71](71-jakarta-destinations.md) | ✅ done (очереди, подписки, browse и временные назначения. `DestinationContractTest`). [Бриф приёмки](../reviews/71-jakarta-destinations.brief.md) |
-| [72](72-jakarta-delivery.md) | Функционально принята: REQ-72-1…8, `DeliveryContractTest` 8/8. REQ-72-9 deferred в открытой [M-05](../../tasks/M-05-local-nightly-performance.md); NFR не пройден. [Бриф приёмки](../reviews/72-jakarta-delivery.brief.md) |
-| [73](73-jakarta-broker-transport.md) | drafted |
-| [74](74-jakarta-java-se-provider.md) | drafted |
-| [75](75-jakarta-xa-recovery.md) | drafted |
-| [76](76-jakarta-ee-integration.md) | drafted |
-| [77](77-jakarta-conformance-release.md) | drafted |
-| [78](78-jakarta-high-availability.md) | drafted |
+| 3, 7 · Сообщения, типы, заголовки | [70 · контракт сообщения](../../openspec/specs/jakarta-message-contract/spec.md) |
+| 4, 8 · Назначения, подписки, просмотр, выборка | [71 · назначения](../../openspec/specs/jakarta-destinations/spec.md) |
+| 6–10 · Сессии, send/receive, ack, транзакции | [72-1 · заголовки](../../openspec/specs/jakarta-message-contract/spec.md), [72-2 · соединение](../../openspec/specs/connection/spec.md), [72-3,4,6,8 · доставка](../../openspec/specs/jakarta-session-delivery/spec.md), [72-5,7 · повтор и восстановление](../../openspec/specs/message-redelivery/spec.md) |
+| §1.1.4 · Сетевое взаимодействие | [REQ-73-1 · согласование соединения](../../openspec/changes/73-jakarta-broker-transport/proposal.md) · [REQ-73-2 · принятые операции](../../openspec/specs/jakarta-broker-transport/spec.md) |
+| 1–2, 5–10, 14–15 и приложение A · Java SE, JNDI, legacy API | 74, 77 |
+| 11–13 · XA, сервер приложений, EE и Connectors | 75, 76, 77 |
+
+## Открытые SDD в OpenSpec
+
+| Область | Постановка | Критерии |
+|---|---|---|
+| Бюджет доставки | [72-delivery-budget](../../openspec/changes/72-delivery-budget/proposal.md) | [REQ-72-9](../../openspec/changes/72-delivery-budget/specs/jakarta-session-delivery/spec.md) |
+| Безопасность, ресурсы, C++ и администрирование | [73-broker-extensions](../../openspec/changes/73-broker-extensions/proposal.md) | [REQ-73-3…7](../../openspec/changes/73-broker-extensions/specs/jakarta-broker-transport/spec.md) |
+| SDK C++, Java, Go и Python × STOMP и Protobuf | [73-sdk-profiles](../../openspec/changes/73-sdk-profiles/proposal.md) | [REQ-73-8…13](../../openspec/changes/73-sdk-profiles/specs/sdk-profiles/spec.md) |
+| Веб-консоль C++ | [73-web-console](../../openspec/changes/73-web-console/proposal.md) | [REQ-73-14…16](../../openspec/changes/73-web-console/specs/web-console/spec.md) |
+| Java SE provider | [74-jakarta-java-se-provider](../../openspec/changes/74-jakarta-java-se-provider/proposal.md) | [REQ-74-1…7](../../openspec/changes/74-jakarta-java-se-provider/specs/jakarta-java-provider/spec.md) |
+| XA и recovery | [75-jakarta-xa-recovery](../../openspec/changes/75-jakarta-xa-recovery/proposal.md) | [REQ-75-1…4](../../openspec/changes/75-jakarta-xa-recovery/specs/jakarta-xa-recovery/spec.md) |
+| Jakarta EE | [76-jakarta-ee-integration](../../openspec/changes/76-jakarta-ee-integration/proposal.md) | [REQ-76-1…4](../../openspec/changes/76-jakarta-ee-integration/specs/jakarta-ee-integration/spec.md) |
+| Проверка полноты и выпуск | [77-jakarta-conformance-release](../../openspec/changes/77-jakarta-conformance-release/proposal.md) | [REQ-77-1…8](../../openspec/changes/77-jakarta-conformance-release/specs/jakarta-conformance/spec.md) |
+| Высокая доступность | [78-jakarta-high-availability](../../openspec/changes/78-jakarta-high-availability/proposal.md) | [REQ-78-1…4](../../openspec/changes/78-jakarta-high-availability/specs/jakarta-high-availability/spec.md) |
+
+Сначала идут SDK и оба протокола, затем высокая доступность и отказоустойчивость.
+TCK проверяет профиль Java. Межъязыковые сценарии проверяют совместимость SDK.
+Функциональная приёмка доставки не закрывает [бюджет REQ-72-9](https://github.com/bas524/tiny-mq/issues/39).
+Срезы изменений, ещё не перенесённые в факты, сверяй с [каталогом изменений](../../openspec/changes/).
+Прежние [70](70-jakarta-message-contract.md), [71](71-jakarta-destinations.md),
+[72](72-jakarta-delivery.md) и [73](73-jakarta-broker-transport.md) сохранены для воспроизводимости.
+Исходные байты 73 проверяют REQ-73-1 и [изменение 82](../../openspec/changes/82-operator-local-snapshot-m28/proposal.md).
+Новые редакции требований ведутся только в OpenSpec.
 
 ## Прежние постановки JMS 2.0
 
