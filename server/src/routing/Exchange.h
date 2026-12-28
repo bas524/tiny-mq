@@ -16,6 +16,7 @@ class Exchange {
   Exchange& operator=(const Exchange&) = delete;
 
  private:
+  std::optional<std::uint64_t> operatorReadyBacklog(const std::string& name) const;
   struct SubscriptionDefinition {
     SubscriptionKind kind;
     std::string topicUri;
@@ -55,11 +56,12 @@ class Exchange {
   Poco::Path _registryPath;
   LocalTransactionJournal _journal;
   std::reference_wrapper<Poco::Logger> _logger;
-  std::mutex _mutex;
+  mutable std::mutex _mutex;
   Registry _durable;
   Registry _shared;
 
   friend class Connection;
+  friend class BrokerServer;
   friend class Consumer;
   friend class Destination;
   friend class Session;

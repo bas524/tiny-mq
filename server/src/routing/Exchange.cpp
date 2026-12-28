@@ -268,6 +268,20 @@ Destination::Ptr Exchange::create(destination::Type type, const std::string& nam
   return createPermanent(type, name);
 }
 
+std::optional<std::uint64_t> Exchange::operatorReadyBacklog(const std::string& name) const {
+  Destination::Ptr queue;
+  {
+    std::lock_guard lock(_mutex);
+    const auto it = _destinations.find(destination::hash(destination::Queue, name));
+    if (it == _destinations.end()) { return std::nullopt; }
+    if (it->second->type() != destination::Queue || it->second->name() != name) {
+      throw std::invalid_argument("destination storage identity conflict");
+    }
+    queue = it->second;
+  }
+  return queue->operatorReadyBacklog();
+}
+
 Destination::Ptr Exchange::createPermanent(destination::Type type, const std::string& name) {
   const auto hash = destination::hash(type, name);
   const auto it = _destinations.find(hash);

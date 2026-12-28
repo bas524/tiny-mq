@@ -68,6 +68,7 @@ class DeliveryState {
   bool retired{false};  // guarded by storageMutex
 
  private:
+  std::uint64_t operatorReadyBacklog() const;
   struct Waiter {
     explicit Waiter(const Selector* filter) : selector(filter) {}
     const Selector* selector;
@@ -142,7 +143,7 @@ class DeliveryState {
   friend class SessionDispatch;
   friend class Destination;
 
-  DestinationMutex _mutex;
+  mutable DestinationMutex _mutex;
   std::array<std::deque<Message::Ptr>, QueueT::kBands> _bands;
   unsigned _nonEmpty{0};
   size_t _special = 0;  // Publications, recovered entries and active body checks.
@@ -171,6 +172,7 @@ class Destination : public std::enable_shared_from_this<Destination> {
   RedeliveryPolicy redeliveryPolicy() const;
 
  private:
+  std::uint64_t operatorReadyBacklog() const;
   // Scoped by the explicit operations-v1 RECOVER call on its worker.
   // Pins only immediate origin returns; scheduled retries and DLQ use FIFO.
   static thread_local std::vector<Message::Ptr>* _wireRecoverReturns;

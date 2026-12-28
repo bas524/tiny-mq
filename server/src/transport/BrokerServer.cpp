@@ -1,5 +1,6 @@
 #include "BrokerServer.h"
 #include "StompConnection.h"
+#include "Exchange.h"
 
 #include <Poco/Exception.h>
 #include <Poco/Net/NetException.h>
@@ -109,6 +110,7 @@ struct BrokerServer::Impl {
   std::jthread worker;
   std::atomic<bool> stopping{false};
   bool started = false;
+  std::atomic<BrokerHealth> health{BrokerHealth::not_started};
   std::uint64_t nextGeneration = 1;
   std::map<std::uint64_t, std::unique_ptr<Registration>> peers;
   bool acceptReady = false;
@@ -404,6 +406,7 @@ struct BrokerServer::Impl {
     shutdown();
     while(outstanding()) { pumpCleanups(); completions(true); }
     stopJobs();
+    health.store(BrokerHealth::stopped);
   }
 };
 
@@ -442,12 +445,26 @@ std::uint16_t BrokerServer::startLoopback() {
   impl_->startJobs();
   impl_->started = true;
   impl_->worker = std::jthread([this] { impl_->reactor->run(); });
+  // A worker may already have exited; never publish running over stopped.
+  auto expected = BrokerHealth::not_started;
+  impl_->health.compare_exchange_strong(expected, BrokerHealth::running);
   return port;
 }
 void BrokerServer::notifyClockChanged() { if (impl_->reactor) { impl_->reactor->wakeUp(); } }
 void BrokerServer::stop() noexcept {
+  auto health = impl_->health.load();
+  while (health != BrokerHealth::stopped &&
+         !impl_->health.compare_exchange_weak(health, BrokerHealth::stopping)) {}
   impl_->stopping.store(true);
   if (impl_->reactor) { impl_->reactor->wakeUp(); }
   if (impl_->worker.joinable()) { impl_->worker.join(); }
+  impl_->health.store(BrokerHealth::stopped);
+}
+
+OperatorQueueSnapshot BrokerServer::operatorSnapshot(const std::string& queueName) const {
+  if (queueName.empty()) { throw Poco::InvalidArgumentException("queue name is empty"); }
+  if (!impl_->dependencies.exchange) { throw Poco::IllegalStateException("broker has no exchange"); }
+  const auto health = impl_->health.load();
+  return {health, impl_->dependencies.exchange->operatorReadyBacklog(queueName)};
 }
 }  // namespace tiny_mq

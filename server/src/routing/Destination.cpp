@@ -13,6 +13,19 @@
 #include <cmath>
 
 namespace tiny_mq {
+std::uint64_t DeliveryState::operatorReadyBacklog() const {
+  std::lock_guard lock(_mutex);
+  std::uint64_t count = 0;
+  for (const auto& band : _bands) {
+    count += band.size();
+  }
+  return count;
+}
+
+std::uint64_t Destination::operatorReadyBacklog() const {
+  return _queue->operatorReadyBacklog();
+}
+
 namespace {
 using SteadyClock = std::chrono::steady_clock;
 
