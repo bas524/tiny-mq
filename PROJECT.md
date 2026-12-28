@@ -30,8 +30,8 @@
 
 | Слот | Значение | Что это |
 |---|---|---|
-| `SPEC_DIR` | docs/jms-spec | каталог SDD, по одной на задачу: `<SPEC_DIR>/<NN>-<slug>.md`; шаблон — `templates/sdd.md` |
-| `TASKS_DIR` | tasks | каталог плана и задач сопровождения; карта статусов `docs/jms-spec/README.md`, следующий шаг `<TASKS_DIR>/CONTINUE-HERE.md` |
+| `SPEC_DIR` | docs/jms-spec | исторические SDD и карта. Новые SDD — [нативные изменения](openspec/README.md#единый-контракт) в `openspec/changes/<slug>/` |
+| `TASKS_DIR` | tasks | задачи сопровождения и исторический план. [Текущая очередь и статусы](https://github.com/users/bas524/projects/2) |
 | `ADR_DIR` | arch | каталог ADR (`NNNN-<slug>.md`, формат MADR) с таблицей в `README.md` |
 | `REVIEWS_DIR` | docs/reviews | каталог материалов ревью: действующие инженерные указатели — K2, исторические отчёты и приёмка — K4; класс задаётся документу |
 | `OPENSPEC_DIR` | openspec | каталог спецификаций-фактов и дельт (правила — `openspec/README.md`) |
@@ -95,8 +95,8 @@ Linux CI проверяет эти же файлы под GCC с `-Werror`.
 Производительность, сторонние зависимости, отказоустойчивость и доступность заданы в
 [ограничениях INT-01](requirements/intents/INT-01-jakarta-messaging.md#ограничения).
 Оценку повышения стандарта C++ и выбора библиотек проводи по этим ограничениям. Критерии
-поставки закреплены в [SDD 77](docs/jms-spec/77-jakarta-conformance-release.md) и
-[SDD 78](docs/jms-spec/78-jakarta-high-availability.md).
+поставки закреплены в [SDD 77](openspec/changes/77-jakarta-conformance-release/proposal.md) и
+[SDD 78](openspec/changes/78-jakarta-high-availability/proposal.md).
 
 ## Обязательный CI и НФТ
 
@@ -125,11 +125,11 @@ cmake --build --preset release --parallel
 Теги `v*` публикуют пакет Linux. На Apple Silicon готовую сборку Release можно
 упаковать локально командой `bash scripts/package-distribution.sh macos-arm64`.
 
-Workflow GitHub Performance отключён по решению Owner.
+Workflow GitHub Performance отключён по решению Owner. Блокирующий парный замер выполняется на mini-PC, ночной A/A на Mac служит дополнительной диагностикой.
 
 НФТ-бюджет +5%, CPU CV ≤5%, ABBA, девять повторов на сторону и учёт CPU storage workers
 сохраняются; методика — [nfr-gate](.claude/skills/nfr-gate/SKILL.md).
-Waiver разрешает только SDD 72 / PR №12 по обычному CI: REQ-72-9 остаётся открытым в
+Waiver разрешает только SDD 72 / PR №12 по обычному CI: [REQ-72-9](openspec/changes/72-delivery-budget/proposal.md) остаётся открытым в
 [M-05](tasks/M-05-local-nightly-performance.md), технический performance verdict rejected.
 Расписание и свидетельства локальных ночных замеров ведутся в [M-05](tasks/M-05-local-nightly-performance.md).
 

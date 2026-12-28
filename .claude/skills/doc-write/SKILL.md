@@ -1,7 +1,16 @@
 ---
 name: doc-write
-description: Написать дельту принятой реализации SDD tiny-mq в спецификацию-факт (гибрид AEF и OpenSpec). Используй после одобренного ревью и шлюзов, до `milestone-status`. Источник истины — SDD, дифф и тесты, вывод — openspec/changes/<NN>-<slug>/. Триггеры: «задокументируй доработку», «опиши поведение SDD NN», стадия `doc-writer` в цепочке.
+description: Сверить дельту OpenSpec с реализацией tiny-mq и обновить документацию. Используй после одобренного ревью и шлюзов, до `milestone-status`. Источник истины — SDD, дифф и тесты, вывод — openspec/changes/<NN>-<slug>/. Триггеры: «задокументируй доработку», «опиши поведение SDD NN», стадия `doc-writer` в цепочке.
 ---
+
+Постановка и размещение материалов — [единый контракт](../../../openspec/README.md#единый-контракт).
+SDD далее означает native OpenSpec Change; legacy-команды применимы только
+к существующим историческим пакетам.
+
+Для новой работы не создавай дельту заново после реализации: проверь уже
+существующий пакет по коду и тестам. Расхождение блокирует documented, а не
+исправляется описанием непредусмотренного поведения. После приёмки Owner
+разрешённый archive переносит эту дельту в `openspec/specs/`; история сохраняется.
 
 # doc-write
 
@@ -23,9 +32,9 @@ description: Написать дельту принятой реализации
 
 ## Шаги
 
-1. Прочитай `docs/jms-spec/<NN>-*.md` (`Acceptance Criteria`, `Test plan`, `Open questions`, `Dependencies`)
+1. Прочитай пакет OpenSpec Change (постановка, дизайн, сценарии дельты, задачи)
    и дифф реализации. Сверь публичный API по коду (сигнатуры реальны).
-2. Создай изменение `openspec/changes/<NN>-<slug>/` (формат — `openspec/README.md`):
+2. Проверь существующее изменение `openspec/changes/<change>/` (формат — `openspec/README.md`):
    `.openspec.yaml`, `proposal.md`, `design.md`, `specs/<capability>/spec.md` — дельта
    `## ADDED/MODIFIED/REMOVED Requirements`: требование → `### Requirement:` с `SHALL` и строкой
    `ID:` из SDD (при MODIFIED — прежний идентификатор);

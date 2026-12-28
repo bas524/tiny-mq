@@ -2,7 +2,15 @@
 
 Начни с [START-HERE.md](START-HERE.md). Значения проекта и команды проверок — в
 [PROJECT.md](PROJECT.md). Для принятого поведения читай [OpenSpec](openspec/README.md),
-для будущего — конкретную SDD из [карты покрытия](docs/jms-spec/README.md).
+для будущего — [единую SDD в OpenSpec](openspec/README.md#единый-контракт)
+из [карты покрытия](docs/jms-spec/README.md). В `docs/jms-spec` не создавай вторую постановку.
+
+## Сопровождение задач в GitHub
+
+Для каждой задачи координатор применяет [github-progress](.claude/skills/github-progress/SKILL.md)
+до начала работ, при каждом переходе и после возобновления. Сверяй метку Issue и статус
+[на доске Tiny-MQ](https://github.com/users/bas524/projects/2). Для изменений в Git
+Done требует приёмки владельца, слияния и зелёного CI на коммите слияния в main.
 
 ## Контекст и артефакты
 
