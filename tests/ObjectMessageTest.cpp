@@ -70,3 +70,50 @@ TEST_F(ObjectMessageTest, testPersistentSendRecv) {
   EXPECT_EQ(out.body(), in->body());
   consumer->acknowledgeOn(*in);
 }
+
+// REQ-92-1
+TEST_F(ObjectMessageTest, FollowUp11_plan) {
+  for (bool transacted : {false, true}) {
+    for (auto reliability : {Message::PERSISTENT, Message::NOT_PERSISTENT}) {
+      Connection connection(*_exchange);
+      connection.start();
+      Session &sender = connection.createSession(
+          transacted ? Session::AcknowledgeMode::SESSION_TRANSACTED
+                     : Session::AcknowledgeMode::AUTO_ACKNOWLEDGE);
+      Session &receiver = connection.createSession(Session::AcknowledgeMode::AUTO_ACKNOWLEDGE);
+      const std::string queueName = std::string(CurrentTestName) +
+          (transacted ? "_commit" : "_send") +
+          (reliability == Message::PERSISTENT ? "_persistent" : "_nonpersistent");
+      Destination::Ptr queue = sender.createDestination(tiny_mq::destination::Queue, queueName);
+      ASSERT_NE(queue, nullptr);
+      Producer::Ptr producer = sender.createProducer(queue);
+      Consumer::Ptr consumer = receiver.createConsumer(queue);
+      ASSERT_NE(producer, nullptr);
+      ASSERT_NE(consumer, nullptr);
+
+      const auto originalBody = bv({0, -128, 127, -1, 42, 0});
+      const std::string originalClassName = "com.example.OpaqueOriginal";
+      const auto replacementBody = bv({-7, 0, 19});
+      const std::string replacementClassName = "com.example.OpaqueReplacement";
+      ObjectMessage out = sender.createObjectMessage(originalBody, originalClassName, reliability);
+      producer->send(out);
+      if (transacted) {
+        sender.commit();
+      }
+      out.setBody(replacementBody, replacementClassName);
+      EXPECT_EQ(replacementBody, out.body());
+      EXPECT_EQ(replacementClassName, out.className());
+
+      auto delivered = consumer->recv();
+      ASSERT_NE(delivered, nullptr);
+      EXPECT_EQ(Message::OBJECT_MESSAGE, delivered->type());
+      ObjectMessage::Ptr in = Message::As<ObjectMessage>(delivered);
+      ASSERT_NE(in, nullptr);
+      EXPECT_EQ(originalBody, in->body());
+      EXPECT_EQ(originalClassName, in->className());
+      EXPECT_NE(out.body(), in->body());
+      EXPECT_NE(out.className(), in->className());
+      consumer->acknowledgeOn(*in);
+    }
+  }
+}
