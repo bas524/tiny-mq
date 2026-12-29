@@ -57,6 +57,37 @@ Owner принял первый baseline для REQ-73-2 12.12.2026. Замер 
 SHA-256 бинарника `bf53b645b445958a217a94086ff8f2c31f2a304859e644378c87dd7ba41ef755`.
 SHA-256 сырых данных `aacf005cfda379b63753ea4fd3161ba81bb4b0490bf3cd8ae7284000f619b84a`.
 
+## Пропускная способность очереди на 10 000 сообщениях
+
+`WireQueueThroughput` передаёт 10 000 различных сообщений по 256 байт через Queue.
+Producer и Consumer работают параллельно по двум TCP loopback STOMP-связям.
+Producer не ждёт Consumer. Consumer проверяет порядок, содержимое и ACK каждого сообщения.
+Wall time идёт от первой отправки до завершения всех SEND и последнего ACK.
+Подготовка и заключительная проверка пустоты очереди выполняются вне интервала.
+Режим `/1` — non-persistent, `/2` — persistent. Общий тайм-аут равен 300 секундам.
+Собери RelWithDebInfo с `ENABLE_TESTS=ON`. Каждый запуск сохраняй отдельно.
+Удерживай штатную NFR-блокировку машины, исключив конфликт с другими замерами.
+
+```bash
+binary="$PWD/cmake-build-releasewithdebuginfo/tiny_mq"
+revision=$(git rev-parse HEAD)
+mkdir -p handoffs/current/M-51/throughput
+run=$(mktemp -d "$PWD/handoffs/current/M-51/throughput/run.XXXXXXXX")
+raw="$run/WireQueueThroughput-$revision.json"
+shasum -a 256 "$binary" > "$run/binary.sha256"
+(cd "$run" && "$binary" --gbench \
+  --benchmark_filter='^WireQueueThroughput/[12]/iterations:1/manual_time$' \
+  --benchmark_out_format=json --benchmark_out="$raw") > "$run/output.log" 2>&1
+cat "$run/output.log"
+```
+
+SHA в имени обозначает исходники проверенной сборки, происхождение бинарника подтверждай отдельно.
+На Linux доступен `sha256sum`. Без Git-клона укажи пути и подтверждённую редакцию вручную.
+`--gbench` может записать ERROR в JSON даже при нулевом коде выхода.
+Проверь обе успешные записи, `sent == received == 10000` и конечное положительное время.
+Обе скорости должны равняться `10000 / elapsed_seconds`. Сохраняй сырой JSON и хеш бинарника.
+Существующий NFR-шлюз по CPU/op с бюджетом 5% сохраняется.
+
 ## Исторические измерения от 31.07.2026
 
 ### Методика

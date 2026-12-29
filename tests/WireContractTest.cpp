@@ -327,6 +327,9 @@ public:
 
     WireWriteResult write(StreamSocket& socket, std::span<const std::byte> data) {
         std::unique_lock lock(mutex_);
+        if (!firstOffer_.has_value()) {
+            firstOffer_ = octets(data);
+        }
         descriptor_ = static_cast<std::uint64_t>(socket.impl()->sockfd());
         if (throw_) {
             throw std::runtime_error("scripted write exception");
@@ -380,6 +383,11 @@ public:
         return descriptor_;
     }
 
+    std::optional<std::string> firstOffer() const {
+        const std::lock_guard lock(mutex_);
+        return firstOffer_;
+    }
+
 private:
     mutable std::mutex mutex_;
     std::condition_variable changed_;
@@ -388,6 +396,7 @@ private:
     std::size_t blocked_ = 0;
     std::size_t pendingInbound_ = 0;
     std::string lastBlocked_;
+    std::optional<std::string> firstOffer_;
     std::optional<std::uint64_t> descriptor_;
     std::optional<WireWriteResult> override_;
     bool started_ = false;
@@ -1271,7 +1280,7 @@ void checkBoundaryTraffic() {
     writer.allow(2);
     ASSERT_TRUE(writePeer(*peer, "A"));
     EXPECT_EQ(readExactly(*peer, 2), std::optional<std::string>{"AB"});
-    ASSERT_TRUE(writer.waitBlocked("CDE"));
+    ASSERT_TRUE(writer.waitBlocked("CDEFG"));
     ASSERT_TRUE(journal.wait(1, [](const auto& log) {
         return hasEvent(log, BoundaryEventKind::written);
     }));
@@ -1547,6 +1556,61 @@ TEST(WireContractTest, CapabilityNegotiation) {
     const auto port = server.startLoopback();
     ASSERT_NO_FATAL_FAILURE(checkPositivePeers(port));
     ASSERT_NO_FATAL_FAILURE(checkHandshakeErrors(port));
+}
+
+// REQ-73-1
+TEST(WireContractTest, WireReadyBlocks) {
+    auto limits = quietLimits();
+    limits.output_bytes = 9;
+    BoundaryJournal journal;
+    ManualClock clock;
+    ScriptedWriter writer;
+    BrokerServer server(limits, boundaryDependencies(journal, clock, writer));
+    auto peer = connectPeer(server.startLoopback());
+    ASSERT_TRUE(peer.has_value());
+    ASSERT_TRUE(journal.waitCreated(1));
+
+    // Both ready blocks must be offered immediately. The short write consumes
+    // all of ABCDE and one byte of FG, leaving a nonzero offset in that block.
+    writer.allow(6);
+    ASSERT_TRUE(writePeer(*peer, "A"));
+    EXPECT_EQ(readExactly(*peer, 6), std::optional<std::string>{"ABCDEF"});
+    ASSERT_TRUE(writer.waitBlocked("G"));
+    EXPECT_EQ(writer.firstOffer(), std::optional<std::string>{"ABCDEFG"});
+    ASSERT_TRUE(journal.wait(0, [](const auto& log) {
+        return eventCount(log, BoundaryEventKind::written) == 1;
+    }));
+    const auto partial = journal.record(0);
+    const auto written = std::find_if(partial.events.begin(), partial.events.end(),
+        [](const auto& event) { return event.kind == BoundaryEventKind::written; });
+    ASSERT_NE(written, partial.events.end());
+    EXPECT_EQ(written->written, 6u);
+    EXPECT_EQ(written->budget, 8u);
+
+    ASSERT_TRUE(writePeer(*peer, "B"));
+    ASSERT_TRUE(journal.wait(0, [](const auto& log) {
+        return hasEvent(log, BoundaryEventKind::bytes, "B");
+    }));
+    const auto queued = journal.record(0);
+    const auto incoming = eventFor(queued, "B");
+    ASSERT_TRUE(incoming.has_value());
+    EXPECT_EQ(incoming->budget, 8u);
+    EXPECT_EQ(eventCount(queued, BoundaryEventKind::written), 1u);
+    ASSERT_TRUE(writer.waitBlocked("GHI"));
+
+    writer.allow(std::numeric_limits<std::size_t>::max());
+    server.notifyClockChanged();
+    EXPECT_EQ(readExactly(*peer, 3), std::optional<std::string>{"GHI"});
+    ASSERT_TRUE(journal.wait(0, [](const auto& log) {
+        return eventCount(log, BoundaryEventKind::written) == 2;
+    }));
+    const auto resumed = journal.record(0);
+    const auto lastWritten = std::find_if(resumed.events.rbegin(), resumed.events.rend(),
+        [](const auto& event) { return event.kind == BoundaryEventKind::written; });
+    ASSERT_NE(lastWritten, resumed.events.rend());
+    EXPECT_EQ(lastWritten->written, 3u);
+    EXPECT_EQ(lastWritten->budget, 9u);
+    ASSERT_TRUE(peerExchange(*peer, "p", "P"));
 }
 
 // REQ-73-1
@@ -1999,12 +2063,17 @@ public:
         call("SEND", sid, {{1, stringTag(dst)}, {2, wireText(value)}, {3, intTag(mode)}});
     }
 
-    PeerFrame delivery(std::string_view id, std::string_view sid, std::string_view consumer) {
-        auto result = read();
+    void verifyDelivery(const PeerFrame& result, std::string_view id,
+                        std::string_view sid, std::string_view consumer) {
         verifyMessage(result, id);
         wireRequire(!result.headers.contains("x-tinymq-result") && result.get("x-tinymq-session") == sid &&
             result.get("x-tinymq-consumer") == consumer && !result.get("x-tinymq-ack").empty(),
             "missing or mismatched delivery metadata");
+    }
+
+    PeerFrame delivery(std::string_view id, std::string_view sid, std::string_view consumer) {
+        auto result = read();
+        verifyDelivery(result, id, sid, consumer);
         return result;
     }
 
@@ -3417,6 +3486,140 @@ TEST(WireContractTest, SendAndAckReplyLost) {
         ADD_FAILURE() << error.what();
     }
 }
+
+void WireQueueThroughput(benchmark::State& state) {
+    constexpr std::size_t count = 10'000;
+    try {
+        OperationsFixture fixture;
+        OperationsPeer producer(fixture.port);
+        OperationsPeer consumer(fixture.port);
+        producer.start();
+        consumer.start();
+        producer.call("CONNECTION_START");
+        consumer.call("CONNECTION_START");
+        const auto producerSession = producer.session();
+        const auto consumerSession = consumer.session();
+        const auto outgoing = producer.queue(producerSession, "wire-throughput");
+        const auto incoming = consumer.queue(consumerSession, "wire-throughput");
+        const auto subscription = consumer.consumer(consumerSession, incoming);
+        std::vector<std::string> payloads;
+        payloads.reserve(count);
+        for (std::size_t index = 0; index < count; ++index) {
+            auto payload = std::to_string(index) + ":";
+            payload.resize(256, 'x');
+            payloads.push_back(std::move(payload));
+        }
+        for (auto iteration : state) {
+            (void)iteration;
+            std::mutex mutex;
+            std::condition_variable changed;
+            std::size_t sent = 0;
+            std::size_t received = 0;
+            bool cancelled = false;
+            std::exception_ptr failure;
+            const auto deadline = std::chrono::steady_clock::now() + 300s;
+            auto receiveFinished = std::chrono::steady_clock::time_point{};
+            // Each peer belongs to one thread. RECEIVE is nonblocking: only
+            // ask for an item after a successful SEND has made it available.
+            // The sender never waits for the receiver or its ACK.
+            std::jthread reader([&] {
+                try {
+                    while (received < count) {
+                        {
+                            std::unique_lock lock(mutex);
+                            wireRequire(changed.wait_until(lock, deadline, [&] {
+                                return cancelled || sent > received;
+                            }), "queue throughput receive deadline exceeded");
+                            if (cancelled) {
+                                return;
+                            }
+                        }
+                        wireRequire(std::chrono::steady_clock::now() <= deadline,
+                            "queue throughput receive deadline exceeded");
+                        const auto id = consumer.send("RECEIVE", consumerSession,
+                            {{1, stringTag(subscription)}});
+                        OperationsPeer::verifyReceipt(consumer.read(), id);
+                        auto response = consumer.read();
+                        if (response.headers.contains("x-tinymq-result")) {
+                            consumer.verifyMessage(response, id);
+                            wireRequire(response.get("x-tinymq-result") == "ok" &&
+                                response.get("x-tinymq-session") == consumerSession &&
+                                response.body == tmq({{1, intTag(0)}}),
+                                "queue throughput invalid empty RECEIVE response");
+                            // A contended queue try-lock can return empty even
+                            // after SEND succeeded. Retry within the same bound.
+                            std::this_thread::yield();
+                            continue;
+                        }
+                        consumer.verifyDelivery(response, id, consumerSession, subscription);
+                        wireRequire(consumer.terminal(id).body == tmq({{1, intTag(1)}}),
+                            "queue throughput RECEIVE count was not one");
+                        wireRequire(receivedText(response.body) == payloads[received],
+                            "queue throughput lost, duplicated or reordered a payload");
+                        consumer.call("ACK_SESSION", consumerSession);
+                        ++received;
+                        wireRequire(std::chrono::steady_clock::now() <= deadline,
+                            "queue throughput receive deadline exceeded");
+                    }
+                    receiveFinished = std::chrono::steady_clock::now();
+                } catch (...) {
+                    const std::lock_guard lock(mutex);
+                    if (!failure) {
+                        failure = std::current_exception();
+                    }
+                    cancelled = true;
+                    changed.notify_all();
+                }
+            });
+            const auto started = std::chrono::steady_clock::now();
+            try {
+                for (const auto& payload : payloads) {
+                    {
+                        const std::lock_guard lock(mutex);
+                        wireRequire(!cancelled, "queue throughput receiver failed");
+                    }
+                    wireRequire(std::chrono::steady_clock::now() <= deadline,
+                        "queue throughput send deadline exceeded");
+                    producer.sendText(producerSession, outgoing, payload, static_cast<int>(state.range(0)));
+                    {
+                        const std::lock_guard lock(mutex);
+                        ++sent;
+                    }
+                    changed.notify_one();
+                }
+            } catch (...) {
+                const std::lock_guard lock(mutex);
+                if (!failure) {
+                    failure = std::current_exception();
+                }
+                cancelled = true;
+                changed.notify_all();
+            }
+            const auto sendFinished = std::chrono::steady_clock::now();
+            reader.join();
+            if (failure) {
+                std::rethrow_exception(failure);
+            }
+            wireRequire(sent == count && received == count, "queue throughput count mismatch");
+            const auto elapsed = std::chrono::duration<double>(
+                std::max(sendFinished, receiveFinished) - started).count();
+            wireRequire(elapsed > 0, "queue throughput clock did not advance");
+            // Exclude this probe from the timed interval; it still gates the
+            // result so extra deliveries cannot produce a successful rate.
+            consumer.empty(consumerSession, subscription);
+            state.SetIterationTime(elapsed);
+            state.SetItemsProcessed(static_cast<std::int64_t>(count));
+            state.counters["sent"] = static_cast<double>(sent);
+            state.counters["received"] = static_cast<double>(received);
+            state.counters["elapsed_seconds"] = elapsed;
+            state.counters["messages_per_second"] = static_cast<double>(count) / elapsed;
+        }
+    } catch (const std::exception& error) {
+        state.SkipWithError(error.what());
+    }
+}
+
+BENCHMARK(WireQueueThroughput)->Arg(1)->Arg(2)->Iterations(1)->UseManualTime();
 
 void WireOperationsProfile(benchmark::State& state) {
     try {

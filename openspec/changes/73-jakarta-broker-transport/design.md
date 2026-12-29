@@ -620,6 +620,7 @@ WireConnection не получает диагностического getter р�
 | WireHandshakeProfile | concept | Google Benchmark runner в защищённом WireContractTest.cpp, ручное NFR evidence |
 | WireContractTest.CapabilityNegotiation | test-suite | Полная wire-матрица и реальный STOMP loopback |
 | WireContractTest.WireConnectionBoundary | test-suite | События, lifecycle, детерминированный writer и ресурсы |
+| WireContractTest.WireReadyBlocks | test-suite | REQ-73-1: частичная запись через границу готовых блоков, would_block, сохранение порядка и бюджета |
 
 ## Rollback
 
