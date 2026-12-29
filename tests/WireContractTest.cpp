@@ -327,6 +327,9 @@ public:
 
     WireWriteResult write(StreamSocket& socket, std::span<const std::byte> data) {
         std::unique_lock lock(mutex_);
+        if (!firstOffer_.has_value()) {
+            firstOffer_ = octets(data);
+        }
         descriptor_ = static_cast<std::uint64_t>(socket.impl()->sockfd());
         if (throw_) {
             throw std::runtime_error("scripted write exception");
@@ -380,6 +383,11 @@ public:
         return descriptor_;
     }
 
+    std::optional<std::string> firstOffer() const {
+        const std::lock_guard lock(mutex_);
+        return firstOffer_;
+    }
+
 private:
     mutable std::mutex mutex_;
     std::condition_variable changed_;
@@ -388,6 +396,7 @@ private:
     std::size_t blocked_ = 0;
     std::size_t pendingInbound_ = 0;
     std::string lastBlocked_;
+    std::optional<std::string> firstOffer_;
     std::optional<std::uint64_t> descriptor_;
     std::optional<WireWriteResult> override_;
     bool started_ = false;
@@ -1271,7 +1280,7 @@ void checkBoundaryTraffic() {
     writer.allow(2);
     ASSERT_TRUE(writePeer(*peer, "A"));
     EXPECT_EQ(readExactly(*peer, 2), std::optional<std::string>{"AB"});
-    ASSERT_TRUE(writer.waitBlocked("CDE"));
+    ASSERT_TRUE(writer.waitBlocked("CDEFG"));
     ASSERT_TRUE(journal.wait(1, [](const auto& log) {
         return hasEvent(log, BoundaryEventKind::written);
     }));
@@ -1547,6 +1556,61 @@ TEST(WireContractTest, CapabilityNegotiation) {
     const auto port = server.startLoopback();
     ASSERT_NO_FATAL_FAILURE(checkPositivePeers(port));
     ASSERT_NO_FATAL_FAILURE(checkHandshakeErrors(port));
+}
+
+// REQ-73-1
+TEST(WireContractTest, WireReadyBlocks) {
+    auto limits = quietLimits();
+    limits.output_bytes = 9;
+    BoundaryJournal journal;
+    ManualClock clock;
+    ScriptedWriter writer;
+    BrokerServer server(limits, boundaryDependencies(journal, clock, writer));
+    auto peer = connectPeer(server.startLoopback());
+    ASSERT_TRUE(peer.has_value());
+    ASSERT_TRUE(journal.waitCreated(1));
+
+    // Both ready blocks must be offered immediately. The short write consumes
+    // all of ABCDE and one byte of FG, leaving a nonzero offset in that block.
+    writer.allow(6);
+    ASSERT_TRUE(writePeer(*peer, "A"));
+    EXPECT_EQ(readExactly(*peer, 6), std::optional<std::string>{"ABCDEF"});
+    ASSERT_TRUE(writer.waitBlocked("G"));
+    EXPECT_EQ(writer.firstOffer(), std::optional<std::string>{"ABCDEFG"});
+    ASSERT_TRUE(journal.wait(0, [](const auto& log) {
+        return eventCount(log, BoundaryEventKind::written) == 1;
+    }));
+    const auto partial = journal.record(0);
+    const auto written = std::find_if(partial.events.begin(), partial.events.end(),
+        [](const auto& event) { return event.kind == BoundaryEventKind::written; });
+    ASSERT_NE(written, partial.events.end());
+    EXPECT_EQ(written->written, 6u);
+    EXPECT_EQ(written->budget, 8u);
+
+    ASSERT_TRUE(writePeer(*peer, "B"));
+    ASSERT_TRUE(journal.wait(0, [](const auto& log) {
+        return hasEvent(log, BoundaryEventKind::bytes, "B");
+    }));
+    const auto queued = journal.record(0);
+    const auto incoming = eventFor(queued, "B");
+    ASSERT_TRUE(incoming.has_value());
+    EXPECT_EQ(incoming->budget, 8u);
+    EXPECT_EQ(eventCount(queued, BoundaryEventKind::written), 1u);
+    ASSERT_TRUE(writer.waitBlocked("GHI"));
+
+    writer.allow(std::numeric_limits<std::size_t>::max());
+    server.notifyClockChanged();
+    EXPECT_EQ(readExactly(*peer, 3), std::optional<std::string>{"GHI"});
+    ASSERT_TRUE(journal.wait(0, [](const auto& log) {
+        return eventCount(log, BoundaryEventKind::written) == 2;
+    }));
+    const auto resumed = journal.record(0);
+    const auto lastWritten = std::find_if(resumed.events.rbegin(), resumed.events.rend(),
+        [](const auto& event) { return event.kind == BoundaryEventKind::written; });
+    ASSERT_NE(lastWritten, resumed.events.rend());
+    EXPECT_EQ(lastWritten->written, 3u);
+    EXPECT_EQ(lastWritten->budget, 9u);
+    ASSERT_TRUE(peerExchange(*peer, "p", "P"));
 }
 
 // REQ-73-1

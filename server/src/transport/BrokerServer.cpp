@@ -104,7 +104,8 @@ struct BrokerServer::Impl {
 
   WireLimits limits;
   BrokerDependencies dependencies;
-  std::vector<std::byte> readBuffer;
+  // Only the reactor uses this buffer: synchronous read handling and writes do not overlap.
+  std::vector<std::byte> ioBuffer;
   std::unique_ptr<Reactor> reactor;
   std::optional<Poco::Net::ServerSocket> listener;
   std::jthread worker;
@@ -301,10 +302,10 @@ struct BrokerServer::Impl {
   void read(std::uint64_t id, bool pollError) {
     auto& peer = *peers.at(id);
     try {
-      const int count = peer.socket.receiveBytes(readBuffer.data(), static_cast<int>(readBuffer.size()));
+      const int count = peer.socket.receiveBytes(ioBuffer.data(), static_cast<int>(ioBuffer.size()));
       if (count == 0) { event(id, WireEof{}, true); }
       else if (count > 0) {
-        event(id, WireBytes{std::span<const std::byte>(readBuffer.data(), static_cast<std::size_t>(count))});
+        event(id, WireBytes{std::span<const std::byte>(ioBuffer.data(), static_cast<std::size_t>(count))});
       } else if (pollError || (errno != EAGAIN && errno != EWOULDBLOCK)) {
         event(id, WireFailure{WireFailureKind::read}, true);
       }
@@ -314,19 +315,43 @@ struct BrokerServer::Impl {
     auto& peer = *peers.at(id);
     if (!peer.pending) { return; }
     try {
-      // A due timer always wins over a new write attempt, including drain.
+      auto block = std::span<const std::byte>(peer.output.front()).subspan(peer.offset);
+      // Keep the common single-block and large-suffix paths copy-free. Every queued
+      // block is nonempty, so the buffer size also bounds the gather's block count.
+      // Drain retains one-block writes and its existing timer granularity.
+      if (!peer.draining && peer.output.size() > 1 && block.size() < ioBuffer.size()) {
+        std::size_t gathered = 0;
+        std::size_t skip = peer.offset;
+        for (const auto& queued : peer.output) {
+          const auto count = std::min(queued.size() - skip, ioBuffer.size() - gathered);
+          std::copy_n(queued.data() + skip, count, ioBuffer.data() + gathered);
+          gathered += count;
+          if (gathered == ioBuffer.size()) { break; }
+          skip = 0;
+        }
+        block = std::span<const std::byte>(ioBuffer.data(), gathered);
+      }
+      // Check after gathering: a due timer wins over any new write, including drain.
       const auto now = dependencies.clock();
       if (peer.deadline && now >= *peer.deadline) { return; }
-      const auto block = std::span<const std::byte>(peer.output.front()).subspan(peer.offset);
       const auto result = dependencies.writer(peer.socket, block);
       if (result.status == WireWriteStatus::would_block && result.bytes == 0) { return; }
       if (result.status != WireWriteStatus::progress || result.bytes == 0 || result.bytes > block.size()) {
         if (peer.draining) { close(id); } else { event(id, WireFailure{WireFailureKind::write}, true); }
         return;
       }
-      peer.offset += result.bytes;
+      std::size_t remaining = result.bytes;
+      while (remaining) {
+        const auto available = peer.output.front().size() - peer.offset;
+        if (remaining < available) {
+          peer.offset += remaining;
+          break;
+        }
+        remaining -= available;
+        peer.output.pop_front();
+        peer.offset = 0;
+      }
       peer.pending -= result.bytes;
-      if (peer.offset == peer.output.front().size()) { peer.output.pop_front(); peer.offset = 0; }
       if (peer.draining) {
         if (!peer.pending) { close(id); } else { watch(peer); }
       } else { event(id, WireWritten{result.bytes}); }
@@ -435,7 +460,7 @@ BrokerDependencies BrokerServer::productionDependencies() {
 BrokerServer::~BrokerServer() noexcept { stop(); }
 std::uint16_t BrokerServer::startLoopback() {
   if (impl_->started || impl_->stopping.load()) { throw Poco::IllegalStateException("Loopback can only be started once"); }
-  impl_->readBuffer.resize(std::min(impl_->limits.frame_bytes, std::size_t{65'536}));
+  impl_->ioBuffer.resize(std::min(impl_->limits.frame_bytes, std::size_t{65'536}));
   impl_->reactor = std::make_unique<Impl::Reactor>(*impl_);
   impl_->listener.emplace(Poco::Net::SocketAddress("127.0.0.1", 0));
   impl_->listener->setBlocking(false);
