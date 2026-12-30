@@ -1,0 +1,5 @@
+schema: aef
+task_ref: openspec/changes/73-stomp-sdk-profile/proposal.md
+status: draft
+version: 0.2
+review_date: 2026-12-28

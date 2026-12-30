@@ -3660,3 +3660,136 @@ void WireOperationsProfile(benchmark::State& state) {
 BENCHMARK(WireOperationsProfile)->Arg(1)->Arg(2)->MeasureProcessCPUTime()->UseRealTime();
 
 }  // namespace
+
+namespace {
+// Public, language-independent bytes exercise the existing loopback peer.
+// REQ-73-2
+TEST(WireContractTest, SdkPublishedVectors) {
+    try {
+        const auto path = std::filesystem::path(__FILE__).parent_path() /
+            "fixtures" / "stomp-operations-v1.tsv";
+        auto* input = std::fopen(path.string().c_str(), "rb");
+        ASSERT_NE(input, nullptr) << path;
+        std::string contents;
+        for (int c; (c = std::fgetc(input)) != EOF;) {
+            contents.push_back(static_cast<char>(c));
+            if (contents.size() > 65536) {
+                break;
+            }
+        }
+        const bool readError = std::ferror(input) != 0;
+        std::fclose(input);
+        ASSERT_FALSE(readError);
+        ASSERT_LE(contents.size(), 65536u);
+        ASSERT_FALSE(contents.empty());
+        ASSERT_EQ(contents.back(), '\n') << "truncated vector file";
+        const auto decode = [](std::string_view encoded) {
+            wireRequire(!encoded.empty() && encoded.size() % 2 == 0, "invalid hex length");
+            std::string bytes;
+            for (std::size_t i = 0; i < encoded.size(); i += 2) {
+                unsigned value = 0;
+                const auto end = encoded.data() + i + 2;
+                const auto parsed = std::from_chars(encoded.data() + i, end, value, 16);
+                wireRequire(parsed.ec == std::errc{} && parsed.ptr == end, "invalid hex octet");
+                bytes.push_back(static_cast<char>(value));
+            }
+            return bytes;
+        };
+        std::vector<std::array<std::string, 7>> rows;
+        std::size_t start = 0;
+        while (start < contents.size()) {
+            const auto end = contents.find('\n', start);
+            const auto line = std::string_view(contents).substr(start, end - start);
+            start = end + 1;
+            if (line.starts_with('#')) {
+                continue;
+            }
+            wireRequire(!line.empty(), "empty vector record");
+            std::array<std::string, 7> fields;
+            std::size_t first = 0;
+            for (std::size_t column = 0; column < fields.size(); ++column) {
+                const auto tab = line.find('\t', first);
+                wireRequire((column == 6) == (tab == std::string_view::npos), "vector column count");
+                fields[column] = line.substr(first, tab == std::string_view::npos ? tab : tab - first);
+                wireRequire(!fields[column].empty(), "empty vector field");
+                first = tab == std::string_view::npos ? line.size() : tab + 1;
+            }
+            rows.push_back(std::move(fields));
+        }
+        const std::array<std::string_view, 13> ids{
+            "plain", "framing", "operations", "dependency", "missing-dependency", "unknown-capability",
+            "plain-send", "plain-subscribe", "start", "unsupported", "session", "truncated", "stop"};
+        ASSERT_EQ(rows.size(), ids.size()) << "missing or extra vectors";
+        OperationsFixture fixture;
+        OperationsPeer commandsPeer(fixture.port);
+        commandsPeer.start();
+        for (std::size_t index = 0; index < rows.size(); ++index) {
+            const auto& row = rows[index];
+            SCOPED_TRACE(row[0]);
+            ASSERT_EQ(row[0], ids[index]) << "unknown, reordered or duplicate vector";
+            const auto request = decode(row[2]);
+            ASSERT_FALSE(request.empty());
+            ASSERT_EQ(request.back(), '\0');
+            if (index < 8) {
+                ASSERT_EQ(row[1], index < 6 ? "negotiate" : "plain");
+                ASSERT_EQ(row[5], "-");
+                OperationsPeer peer(fixture.port);
+                if (index >= 6) {
+                    ASSERT_EQ(peer.connect({}, {}).command, "CONNECTED");
+                }
+                peer.write(std::string_view(request).substr(0, request.size() / 2));
+                peer.write(std::string_view(request).substr(request.size() / 2));
+                const auto observed = peer.read();
+                EXPECT_EQ(observed.command, row[3]);
+                EXPECT_EQ(observed.get("message"), row[4] == "-" ? "" : row[4]);
+                EXPECT_EQ(observed.get("x-tinymq-capabilities"), row[6] == "-" ? "" : row[6]);
+                if (row[4] == "-") {
+                    EXPECT_FALSE(observed.headers.contains("message"));
+                }
+                if (row[6] == "-") {
+                    EXPECT_FALSE(observed.headers.contains("x-tinymq-capabilities"));
+                }
+                EXPECT_TRUE(observed.body.empty());
+                if (observed.command == "CONNECTED") {
+                    EXPECT_EQ(observed.get("version"), "1.2");
+                    EXPECT_EQ(observed.get("heart-beat"), "0,0");
+                } else {
+                    peer.expectEof();
+                }
+                continue;
+            }
+            ASSERT_EQ(row[1], index == 8 ? "glued" : "operation");
+            ASSERT_EQ(row[3], "MESSAGE");
+            ASSERT_EQ(row[6], "-");
+            ASSERT_EQ(row[4], index == 9 || index == 11 ? "invalid-argument" : "ok");
+            ASSERT_EQ(decode(row[5]), std::string("TMQ1\0\0", 6));
+            // Fragment the first command and coalesce a legal heartbeat after its NUL.
+            if (index == 8) {
+                commandsPeer.write(std::string_view(request).substr(0, 1));
+                commandsPeer.write(request.substr(1) + "\n");
+            } else {
+                commandsPeer.write(std::string_view(request).substr(0, request.size() / 2));
+                commandsPeer.write(std::string_view(request).substr(request.size() / 2));
+            }
+            const auto transport = commandsPeer.read();
+            OperationsPeer::verifyReceipt(transport, row[0]);
+            EXPECT_TRUE(transport.get("x-tinymq-result").empty());
+            EXPECT_TRUE(transport.get("x-tinymq-ack").empty());
+            EXPECT_FALSE(transport.headers.contains("x-tinymq-result"));
+            EXPECT_FALSE(transport.headers.contains("x-tinymq-ack"));
+            const auto terminal = commandsPeer.terminal(row[0], row[4]);
+            EXPECT_EQ(terminal.body, decode(row[5]));
+            EXPECT_TRUE(terminal.get("x-tinymq-ack").empty());
+            EXPECT_FALSE(terminal.headers.contains("x-tinymq-ack"));
+            if (index == 10) {
+                EXPECT_FALSE(terminal.get("x-tinymq-session").empty());
+            } else {
+                EXPECT_TRUE(terminal.get("x-tinymq-session").empty());
+                EXPECT_FALSE(terminal.headers.contains("x-tinymq-session"));
+            }
+        }
+    } catch (const std::exception& error) {
+        ADD_FAILURE() << error.what();
+    }
+}
+}  // namespace
