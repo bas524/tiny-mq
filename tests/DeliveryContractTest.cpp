@@ -385,11 +385,12 @@ TEST_F(DeliveryContractTest, ReceiveLifecycle) {
     const auto predicateRelease = releasePredicate.get_future().share();
     holding = std::async(std::launch::async, [&, predicateRelease] {
       ASSERT_EQ(std::future_status::ready, relock.wait_for(2s));
+      // The observer signals before the wait releases the queue lock.
       EXPECT_THROW(automatic->receiveChecked([&](const Message&) -> bool {
         predicateEntered.set_value();
         predicateRelease.wait();
         throw std::runtime_error("body check failed");
-      }, 0), std::runtime_error);
+      }, 250'000), std::runtime_error);
     });
     timed = std::async(std::launch::async, [&] {
       const std::function<void()> observing = [&] { waitingForRelock.set_value(); };
@@ -412,6 +413,7 @@ TEST_F(DeliveryContractTest, ReceiveLifecycle) {
     ASSERT_TRUE(original);
     EXPECT_EQ("restored after exception", body(original));
     EXPECT_EQ(1, original->jmsHeaders.jmsDeliveryCount());
+    EXPECT_FALSE(awakened->receiveNoWait());
   }
 
   {
